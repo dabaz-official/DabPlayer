@@ -36,14 +36,23 @@ public struct AudioEntry: Identifiable, Sendable {
     /// from a non-main task and should honor task cancellation when possible.
     public let resolver: (@Sendable (ResolveReason) async throws -> AudioSource)?
 
+    /// Optional host-provided audible duration in seconds. When
+    /// `DabPlayerConfiguration.assumeEncoderDelay` is enabled for an MP3
+    /// stream without Xing/Info trim metadata, this value caps the trimmed
+    /// audible output so the unknown trailing encoder padding can be removed.
+    /// It is ignored for streams that carry container/LAME trim metadata.
+    public let expectedDuration: TimeInterval?
+
     public init(
         id: String,
         source: AudioSource? = nil,
-        resolver: (@Sendable (ResolveReason) async throws -> AudioSource)? = nil
+        resolver: (@Sendable (ResolveReason) async throws -> AudioSource)? = nil,
+        expectedDuration: TimeInterval? = nil
     ) {
         self.id = id
         self.source = source
         self.resolver = resolver
+        self.expectedDuration = expectedDuration
     }
 }
 
@@ -242,10 +251,21 @@ public struct DabPlayerConfiguration: Sendable, Equatable {
     /// Target streaming buffer duration used to size the bounded ring, in
     /// seconds.
     public var targetBufferDuration: TimeInterval
-    /// Opt-in policy for MP3 streams without trim metadata. Phase 1 relies on
-    /// container trim metadata only and does not apply speculative trimming;
-    /// this field is reserved for the implementation of the documented
-    /// assumption policy. Defaults to false.
+    /// Opt-in speculative trimming for MP3 streams that contain no Xing/Info
+    /// trim metadata (so AudioToolbox leaves encoder delay/padding in the
+    /// decoded output). When true:
+    ///
+    /// - Assumes the standard LAME leading encoder delay of 576 source sample
+    ///   frames and removes it (converted to nearest output frames if output
+    ///   and source sample rates differ).
+    /// - If the active `AudioEntry.expectedDuration` is a finite positive
+    ///   value, caps the audible output at that duration's frame count so the
+    ///   unknown trailing padding is removed too; otherwise trailing padding
+    ///   cannot be inferred and remains in the decoded output.
+    /// - Never alters streams that already carry container/LAME trim metadata.
+    ///
+    /// Hosts enabling this accept mis-trim risk when an untagged encoder does
+    /// not use the assumed delay. Defaults to false.
     public var assumeEncoderDelay: Bool
     /// Output sample rate; `nil` uses hardware-native rate (or 44.1 kHz when
     /// unavailable).

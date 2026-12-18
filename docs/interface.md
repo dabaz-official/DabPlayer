@@ -38,11 +38,15 @@ public struct AudioEntry: Identifiable, Sendable {
     public let id: String
     public let source: AudioSource?
     public let resolver: (@Sendable (ResolveReason) async throws -> AudioSource)?
+    /// Optional host-provided audible duration, used only by the
+    /// assumeEncoderDelay policy for metadata-less MP3 trimming.
+    public let expectedDuration: TimeInterval?
 
     public init(
         id: String,
         source: AudioSource? = nil,
-        resolver: (@Sendable (ResolveReason) async throws -> AudioSource)? = nil
+        resolver: (@Sendable (ResolveReason) async throws -> AudioSource)? = nil,
+        expectedDuration: TimeInterval? = nil
     )
 }
 ```
@@ -50,6 +54,9 @@ public struct AudioEntry: Identifiable, Sendable {
 Rules:
 
 - Either `source` or `resolver` must be present.
+- `expectedDuration` is ignored for streams that already carry container/LAME
+  trim metadata; when finite and positive it lets the opt-in
+  `assumeEncoderDelay` policy derive untagged MP3 trailing padding.
 - If `resolver` is present it is authoritative for initial load, prefetch, and
   retries. Static `source` is for fixed URLs and local files.
 - Resolving is lazy and just-in-time. A host can return a fresh expiring CDN
@@ -221,6 +228,28 @@ outputSampleRate` capped to the ring capacity. `rate` is clamped to
 `AVAudioUnitTimePitch`); `volume` is clamped to `0...1`. The configuration
 remains value-typed and `Sendable`.
 
+### `assumeEncoderDelay` contract (metadata-less MP3)
+
+`assumeEncoderDelay` is an explicit opt-in for MP3 streams that have **no
+Xing/Info trim metadata** (so AudioToolbox leaves encoder delay/padding in
+decoded PCM):
+
+- When true, DabPlayer assumes the standard LAME leading encoder delay of
+  **576 source sample frames** and removes it from the start of playback. If
+  output and source sample rates differ, the delay is converted to nearest
+  output frames by duration; matching rates are exact.
+- If the active `AudioEntry.expectedDuration` is finite and positive, the
+  trimmed audible output is capped at `round(expectedDuration * outputRate)`
+  frames, removing the unknown trailing padding as well. If it is absent,
+  trailing padding cannot be inferred and remains in decoded output (only the
+  leading delay is trimmed).
+- The policy never changes streams that already carry Xing/Info/LAME or M4A
+  trim metadata. Hosts opting in accept mis-trim risk when an untagged encoder
+  does not use the assumed delay; expectedDuration is trusted as the audible
+  length and clamped to the raw decoded length minus the assumed leading delay.
+- The same policy applies to initial playback, seek/resume (raw decoder seek is
+  offset by the assumed delay), retries, and preloaded queue entries.
+
 ## Error model
 
 ```swift
@@ -391,9 +420,11 @@ Still open for later phases:
 - Audible-boundary event timing: the main actor reconciles the router's atomic
   current handle on its progress tick; output frames are sample-exact at the
   boundary, but event timestamp tolerance on a live device remains to validate.
-- `assumeEncoderDelay` is reserved and not applied yet; `prefetch` resolve
-  reasons (preloading currently uses the entry source/resolver directly) and
-  `metadata` events are not emitted yet.
+- `prefetch` resolve reasons (preloading currently uses the entry
+  source/resolver directly) and ICY `metadata` events are not emitted yet.
+- `assumeEncoderDelay` is implemented for metadata-less MP3 as documented
+  above; VBR/resampled MP3 byte-range seek fast paths remain follow-ups
+  (current fast planner covers matching-rate LAME CBR only).
 - Which format needs its own demux path (FLAC, Ogg Vorbis) and whether it stays
   in the core or an optional product.
 - `rate` lives in the core facade (0.25...4.0, via `AVAudioUnitTimePitch` when

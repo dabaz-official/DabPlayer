@@ -11,7 +11,9 @@ app.
 > volume/rate, ordered state/progress events, resolver/retry/cancellation —
 > preloaded gapless queue transitions with atomic ring handoff, loop modes,
 > non-interrupting queue edits, a bounded byte-range seek planner for LAME CBR
-> MP3, and Phase 3 effects/system integration: parametric equalizer bands,
+> MP3, an opt-in metadata-less MP3 `assumeEncoderDelay` trimming policy with
+> optional `expectedDuration`, and Phase 3 effects/system integration:
+> parametric equalizer bands,
 > host-provided `AVAudioUnit` effect nodes, a mixed-output audio frame tap,
 > and an iOS `AVAudioSession` interruption/route-change coordinator.
 > Device-level real-time validation and the
@@ -82,6 +84,8 @@ network buffer -> demuxer -> decoder -> PCM ring buffer -> Deck
   queue implementation notes and limits
 - [`docs/phase-3-notes.md`](docs/phase-3-notes.md) — Phase 3 effects and audio
   tap implementation notes and limits
+- [`docs/mp3-compatibility-notes.md`](docs/mp3-compatibility-notes.md) — MP3
+  `assumeEncoderDelay` contract and compatibility follow-ups
 - [`docs/adr/0001-foundation.md`](docs/adr/0001-foundation.md) — architecture
   decision: standalone native streaming core with host-owned product state
 - [`docs/design-review-risks.md`](docs/design-review-risks.md) — risks and

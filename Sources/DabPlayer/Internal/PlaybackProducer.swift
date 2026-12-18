@@ -99,13 +99,45 @@ final class PlaybackProducer: @unchecked Sendable {
                     maxOutputFrames = max(0, plan.totalTrimmedFrames - startFrame)
                 } else {
                     let fullDecoder = try PCMDecoder(source: byteSource)
-                    let info = try fullDecoder.configure(sampleRate: sampleRate)
-                    if resumeFrame > 0 {
-                        try fullDecoder.seek(toFrame: resumeFrame)
+                    let decoderInfo = try fullDecoder.configure(sampleRate: sampleRate)
+                    var seekTarget = resumeFrame
+                    var finalDuration = decoderInfo.duration
+
+                    if configuration.assumeEncoderDelay,
+                       let mp3Info = try MP3SeekPlanner.probe(byteSource),
+                       mp3Info.tagKind == nil {
+                        let leading = MP3TrimAssumptionPolicy.leadingOutputFrames(
+                            sourceSampleRate: mp3Info.sampleRate,
+                            outputSampleRate: sampleRate
+                        )
+                        if leading > 0 {
+                            if resumeFrame == 0 {
+                                framesToDiscard = leading
+                            } else {
+                                seekTarget = resumeFrame + leading
+                            }
+                            let rawTotalFrames = Int64(
+                                max(0, (decoderInfo.duration * sampleRate).rounded())
+                            )
+                            let maxAudibleFrames = max(0, rawTotalFrames - leading)
+                            if let expectedFrames = MP3TrimAssumptionPolicy.expectedOutputFrames(
+                                duration: entry.expectedDuration,
+                                outputSampleRate: sampleRate
+                            ) {
+                                let effectiveTotal = min(expectedFrames, maxAudibleFrames)
+                                maxOutputFrames = max(0, effectiveTotal - startFrame)
+                                finalDuration = Double(effectiveTotal) / sampleRate
+                            } else {
+                                finalDuration = Double(maxAudibleFrames) / sampleRate
+                            }
+                        }
+                    }
+                    if seekTarget > 0 {
+                        try fullDecoder.seek(toFrame: seekTarget)
                     }
                     decoder = fullDecoder
-                    openedDuration = info.duration
-                    openedSeekable = info.isSeekable
+                    openedDuration = finalDuration
+                    openedSeekable = decoderInfo.isSeekable
                 }
                 if !didOpenOnce {
                     didOpenOnce = true

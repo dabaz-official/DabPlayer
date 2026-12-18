@@ -65,7 +65,7 @@ struct MP3StreamInfo: Sendable {
     let channelMode: UInt8
     let frameSamples: Int
     let audioStartByte: Int64
-    let tagKind: String
+    let tagKind: String?
     let totalAudioFrames: Int64?
     let totalBytes: Int64?
     let toc: [UInt8]?
@@ -272,7 +272,7 @@ enum MP3SeekPlanner {
             && header.channelMode == info.channelMode
     }
 
-    private static func probe(_ source: any ByteSource) throws -> MP3StreamInfo? {
+    static func probe(_ source: any ByteSource) throws -> MP3StreamInfo? {
         guard source.size >= 10 else { return nil }
         let prefix: Data
         do {
@@ -319,8 +319,33 @@ enum MP3SeekPlanner {
         let frameBytes = [UInt8](frameData)
         let tagOffset = 4 + sideInfoSize
         guard tagOffset + 8 <= frameBytes.count else { return nil }
-        let tagKind = String(bytes: frameBytes[tagOffset..<(tagOffset + 4)], encoding: .ascii) ?? ""
-        guard tagKind == "Xing" || tagKind == "Info" else { return nil }
+        let rawTag = String(bytes: frameBytes[tagOffset..<(tagOffset + 4)], encoding: .ascii) ?? ""
+        guard rawTag == "Xing" || rawTag == "Info" else {
+            // Valid MPEG Layer III stream without Xing/Info trim metadata. The
+            // first frame is audio; callers such as assumeEncoderDelay use
+            // this to distinguish untagged MP3 from non-MP3 sources.
+            return MP3StreamInfo(
+                versionRaw: firstHeader.versionRaw,
+                bitrate: firstHeader.bitrate,
+                sampleRate: firstHeader.sampleRate,
+                channelMode: firstHeader.channelMode,
+                frameSamples: firstHeader.frameSamples,
+                audioStartByte: searchStart,
+                tagKind: nil,
+                totalAudioFrames: nil,
+                totalBytes: nil,
+                toc: nil,
+                encoderDelay: nil,
+                encoderPadding: nil,
+                hasLameTag: false,
+                firstFrameData: nil,
+                framesFieldOffset: nil,
+                bytesFieldOffset: nil,
+                tocOffset: nil,
+                lameOffset: nil
+            )
+        }
+        let tagKind = rawTag
         let flags = UInt32(frameBytes[tagOffset + 4]) << 24
             | UInt32(frameBytes[tagOffset + 5]) << 16
             | UInt32(frameBytes[tagOffset + 6]) << 8
