@@ -66,6 +66,8 @@ network buffer -> demuxer -> decoder -> PCM ring buffer -> Deck
 - [`docs/phase-0-spike.md`](docs/phase-0-spike.md) — Phase 0 research brief
 - [`docs/adr/0001-foundation.md`](docs/adr/0001-foundation.md) — architecture
   decision: standalone native streaming core with host-owned product state
+- [`docs/design-review-risks.md`](docs/design-review-risks.md) — risks and
+  clarifications to settle during Phase 0
 - [`AGENTS.md`](AGENTS.md) — project contract, pins, commands, and gates
 
 ## Roadmap
