@@ -1,7 +1,9 @@
 # DabPlayer Interface Draft
 
-> **Status:** draft for Phase 0 review. The semantics below are the contract to
-> validate; exact Swift spelling and defaults may change after the spike.
+> **Status:** Phase 1 implementation draft. The single-entry core and basic
+> linear queue are implemented; preloaded gapless queue transitions,
+> device-level real-time validation, and the remaining questions below are
+> follow-ups. Exact Swift spelling and defaults may change.
 
 ## Design rules
 
@@ -168,7 +170,16 @@ public protocol DabPlayerDelegate: AnyObject {
 - Trim metadata is used when present. Streams without metadata use exact
   trimming only when the host opts into the documented assumption policy.
 - Seeking is format-dependent; `isSeekable` reports the current entry's
-  capability, and `seek(to:)` is a no-op/error state when unavailable.
+  capability, and `seek(to:)` is a no-op leaving state/events unchanged when
+  unavailable or no entry is active. Seeking during playback transitions
+  through `.buffering` and back to `.playing`; seeking while paused settles in
+  `.paused` at the new position. Phase 0 measured that system callback MP3
+  HTTP seek scans forward through compressed bytes rather than doing a direct
+  byte-range jump (M4A uses its `moov` sample table for direct Range access).
+- **Phase 1 status:** single-entry trimming and decoding are frame-accurate
+  through AudioToolbox. Linear queue transitions currently restart the decoder
+  between entries and are not yet preloaded or sample-gap-free; Phase 2 owns
+  the preloaded ring join and gapless queue contract.
 
 ## Configuration
 
@@ -180,10 +191,24 @@ public struct DabPlayerConfiguration: Sendable {
     public var outputSampleRate: Double?   // nil = hardware-native
     public var retryPolicy: RetryPolicy
 }
+
+public struct RetryPolicy: Sendable, Equatable {
+    public var maxRetries: Int            // retries after first attempt; default 2
+    public var initialDelay: TimeInterval // default 0.5
+    public var maxDelay: TimeInterval     // default 4.0
+}
 ```
 
-Exact defaults are intentionally left open until Phase 0 measurements. The
-configuration must remain value-typed and `Sendable`.
+Phase 1 defaults: `startupBufferDuration = 0.1`, `targetBufferDuration = 1.0`,
+`assumeEncoderDelay = false`, `outputSampleRate = nil` (hardware-native, with
+44.1 kHz fallback), and `RetryPolicy(maxRetries: 2, initialDelay: 0.5,
+maxDelay: 4.0)`. Phase 1 outputs stereo Float32 PCM; ring capacity is the next
+power of two at or above `targetBufferDuration * outputSampleRate` (minimum
+1024 frames), and the startup threshold is `startupBufferDuration *
+outputSampleRate` capped to the ring capacity. `rate` is clamped to
+`0.25...4.0` (1.0 uses the direct graph; other rates use
+`AVAudioUnitTimePitch`); `volume` is clamped to `0...1`. The configuration
+remains value-typed and `Sendable`.
 
 ## Error model
 
@@ -242,13 +267,32 @@ Resolved by Phase 0:
   forward through compressed bytes, so a byte-level MP3 seek strategy or a
   documented cost remains a Phase 1 item.
 
-Still open for Phase 1:
+Implemented in Phase 1 (from the Phase 0 proposals):
 
-- Final startup/buffer defaults (`startupBufferDuration`, `targetBufferDuration`)
-  and real-time underrun/seek policy on a live audio device.
+- `AudioEntry` identity is by `id`; remote headers are documented as sensitive.
+- `seek(to:)` is a no-op when `isSeekable == false` (hosts can gate on
+  `isSeekable`).
+- `bufferedTime` is the absolute buffered position on the `currentTime`
+  timeline; nil when unknown.
+- Supersession cancellation is silent; `.failed(.cancelled)` is not emitted
+  for stale work.
+- `loopMode == .one` decodes/trims the entry again for each repeat.
+- Progress emits a final value on pause, stop, seek settle, and entry
+  completion. Phase 1 also emits a final progress value and resets timing to
+  zero when a queue ends or is stopped.
+- Final progress on seek settle is emitted when the post-seek decoder reaches
+  its startup threshold; periodic progress ticks target roughly 8 Hz.
+
+Still open for Phase 1 / later phases:
+
+- Final startup/buffer defaults (currently 0.1 s / 1.0 s) and real-time
+  underrun/seek policy on a live audio device.
+- Audible-boundary event timing: Phase 1 sets `currentEntry` and emits
+  `currentEntryChanged` when the engine starts after the startup buffer, not
+  from a render-clock boundary; device validation remains.
+- `assumeEncoderDelay` is reserved and not applied in Phase 1; `prefetch`
+  resolve reasons and `metadata` events are not emitted yet.
 - Which format needs its own demux path (FLAC, Ogg Vorbis) and whether it stays
   in the core or an optional product.
-- Whether `rate` should stay in the core facade or wait for Phase 3's effects
-  graph.
-- Audible-boundary event timing and the contract clarifications listed in
-  `design-review-risks.md` / `phase-0-findings.md`.
+- `rate` now lives in the core facade (0.25...4.0, via `AVAudioUnitTimePitch`
+  when not 1.0); device/effects validation remains.

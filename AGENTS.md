@@ -29,14 +29,16 @@ and apply only if a demo app or other UI is added.
 
 ## Commands
 
-Run from the repository root once `Package.swift` exists:
+Run from the repository root:
 
 ```sh
 swift build
 swift test
 ```
 
-Phase 0 is docs-and-spike only; the package has not been scaffolded yet.
+The production package is scaffolded at the repository root. The throwaway
+Phase 0 spike remains under `Spike/` as its own package and is not part of the
+`DabPlayer` product.
 
 ## Definition of Done
 
@@ -51,13 +53,16 @@ Phase 0 is docs-and-spike only; the package has not been scaffolded yet.
 - [ ] No host-specific types (NetEase, Song, SwiftUI, History) leaked into the library
 - [ ] No secrets, debug logs, or commented-out code
 
-## Structure (planned)
+## Structure
 
 ```
-Sources/DabPlayer/     public facade and internal playback layers
-Tests/DabPlayerTests/  unit and manual-rendering integration tests
-docs/adr/              architecture decision records
-docs/                  interface draft and phase notes
+Sources/DabPlayer/          public facade, public types, internal playback layers
+Sources/CDabPlayerRing/     internal C lock-free stereo PCM ring
+Tests/DabPlayerTests/       unit, local-HTTP, and manual-rendering integration tests
+Tests/DabPlayerTests/Fixtures  small synthetic audio fixtures used by tests
+docs/adr/                   architecture decision records
+docs/                       interface draft and phase notes
+Spike/                      throwaway Phase 0 spike package (not a product target)
 ```
 
 ## Project-specific rules

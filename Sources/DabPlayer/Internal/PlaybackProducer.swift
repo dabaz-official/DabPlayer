@@ -1,0 +1,323 @@
+import Foundation
+
+enum PipelineEvent: Sendable {
+    case opened(duration: TimeInterval, isSeekable: Bool)
+    case startupReady
+    case retrying(attempt: Int, error: PlayerError, hasStarted: Bool)
+    case resumed
+    case failed(PlayerError)
+    case finished(totalFrames: Int64)
+}
+
+private struct PlaybackFailure: Error, Sendable {
+    let playerError: PlayerError
+    let retryable: Bool
+}
+
+/// Background producer: resolves the entry source, opens the callback decoder,
+/// and writes planar stereo PCM into the bounded ring until finished,
+/// cancelled, or terminally failed. It never touches the render thread.
+final class PlaybackProducer: @unchecked Sendable {
+    private let entry: AudioEntry
+    private let configuration: DabPlayerConfiguration
+    private let sampleRate: Double
+    private let ring: PCMRingBuffer
+    private let startupFrames: Int
+    private let startFrame: Int64
+    private let generation: UInt64
+    private let onEvent: @Sendable (PipelineEvent, UInt64) async -> Void
+
+    init(
+        entry: AudioEntry,
+        configuration: DabPlayerConfiguration,
+        sampleRate: Double,
+        ring: PCMRingBuffer,
+        startupFrames: Int,
+        startFrame: Int64,
+        generation: UInt64,
+        onEvent: @escaping @Sendable (PipelineEvent, UInt64) async -> Void
+    ) {
+        self.entry = entry
+        self.configuration = configuration
+        self.sampleRate = sampleRate
+        self.ring = ring
+        self.startupFrames = max(1, startupFrames)
+        self.startFrame = max(0, startFrame)
+        self.generation = generation
+        self.onEvent = onEvent
+    }
+
+    func run() async {
+        var framesWritten: Int64 = 0
+        var didBecomeReady = false
+        var didOpenOnce = false
+        var isFirstResolve = true
+        var retryAttempt = 0
+        var recoveringAfterRetry = false
+
+        while !Task.isCancelled {
+            do {
+                let reason: ResolveReason = isFirstResolve
+                    ? .initialLoad
+                    : .retry(attempt: max(1, retryAttempt))
+                isFirstResolve = false
+                let source = try await resolveSource(reason: reason)
+                let byteSource = try makeByteSource(source)
+                let decoder = try PCMDecoder(source: byteSource)
+                let info = try decoder.configure(sampleRate: sampleRate)
+                if !didOpenOnce {
+                    didOpenOnce = true
+                    await onEvent(
+                        .opened(duration: info.duration, isSeekable: info.isSeekable),
+                        generation
+                    )
+                }
+
+                let resumeFrame = startFrame + framesWritten
+                if resumeFrame > 0 {
+                    try decoder.seek(toFrame: resumeFrame)
+                }
+
+                let chunkFrames = 4_096
+                var leftBuffer = [Float](repeating: 0, count: chunkFrames)
+                var rightBuffer = [Float](repeating: 0, count: chunkFrames)
+
+                while !Task.isCancelled {
+                    let framesRead = try leftBuffer.withUnsafeMutableBufferPointer { left in
+                        try rightBuffer.withUnsafeMutableBufferPointer { right in
+                            try decoder.readPlanar(
+                                maxFrames: chunkFrames,
+                                left: left.baseAddress!,
+                                right: right.baseAddress!
+                            )
+                        }
+                    }
+                    if Task.isCancelled { return }
+                    if framesRead == 0 {
+                        if !didBecomeReady {
+                            didBecomeReady = true
+                            await onEvent(.startupReady, generation)
+                        }
+                        await onEvent(.finished(totalFrames: framesWritten), generation)
+                        return
+                    }
+
+                    if recoveringAfterRetry {
+                        recoveringAfterRetry = false
+                        retryAttempt = 0
+                        await onEvent(.resumed, generation)
+                    }
+
+                    var offset = 0
+                    while offset < framesRead {
+                        if Task.isCancelled { return }
+                        let written = leftBuffer.withUnsafeBufferPointer { left in
+                            rightBuffer.withUnsafeBufferPointer { right in
+                                ring.write(
+                                    left: left.baseAddress! + offset,
+                                    right: right.baseAddress! + offset,
+                                    frameCount: framesRead - offset
+                                )
+                            }
+                        }
+                        if written == 0 {
+                            do {
+                                try await Task.sleep(nanoseconds: 5_000_000)
+                            } catch {
+                                return
+                            }
+                        } else {
+                            offset += written
+                            framesWritten += Int64(written)
+                            if !didBecomeReady, Int(ring.framesWritten) >= startupFrames {
+                                didBecomeReady = true
+                                await onEvent(.startupReady, generation)
+                            }
+                        }
+                    }
+                }
+                return
+            } catch {
+                if Task.isCancelled || error is CancellationError {
+                    return
+                }
+                let failure = mapFailure(error)
+                if failure.retryable, retryAttempt < configuration.retryPolicy.maxRetries {
+                    retryAttempt += 1
+                    recoveringAfterRetry = true
+                    await onEvent(
+                        .retrying(
+                            attempt: retryAttempt,
+                            error: failure.playerError,
+                            hasStarted: didBecomeReady
+                        ),
+                        generation
+                    )
+                    let delay = retryDelay(attempt: retryAttempt)
+                    if delay > 0 {
+                        do {
+                            try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                        } catch {
+                            return
+                        }
+                    }
+                    continue
+                }
+                await onEvent(.failed(failure.playerError), generation)
+                return
+            }
+        }
+    }
+
+    private func resolveSource(reason: ResolveReason) async throws -> AudioSource {
+        if let resolver = entry.resolver {
+            do {
+                return try await resolver(reason)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                throw PlaybackFailure(
+                    playerError: PlayerError(
+                        code: .resolverFailed,
+                        message: "AudioEntry resolver failed",
+                        underlyingDescription: String(describing: error)
+                    ),
+                    retryable: true
+                )
+            }
+        }
+        if let source = entry.source {
+            return source
+        }
+        throw PlaybackFailure(
+            playerError: PlayerError(
+                code: .invalidSource,
+                message: "AudioEntry has neither source nor resolver"
+            ),
+            retryable: false
+        )
+    }
+
+    private func makeByteSource(_ source: AudioSource) throws -> any ByteSource {
+        do {
+            switch source {
+            case .remote(let url, let headers):
+                guard let scheme = url.scheme?.lowercased(),
+                      scheme == "http" || scheme == "https"
+                else {
+                    throw PlaybackFailure(
+                        playerError: PlayerError(
+                            code: .invalidSource,
+                            message: "Remote source requires an http or https URL",
+                            underlyingDescription: url.absoluteString
+                        ),
+                        retryable: false
+                    )
+                }
+                return try HTTPRangeByteSource(url: url, headers: headers)
+            case .file(let url):
+                return try FileByteSource(url: url)
+            }
+        } catch let failure as PlaybackFailure {
+            throw failure
+        } catch let error as ByteSourceError {
+            throw mapByteSourceError(error)
+        }
+    }
+
+    private func mapFailure(_ error: Error) -> PlaybackFailure {
+        if let failure = error as? PlaybackFailure {
+            return failure
+        }
+        if let sourceError = error as? ByteSourceError {
+            return mapByteSourceError(sourceError)
+        }
+        if let decoderError = error as? PCMDecoderError {
+            switch decoderError {
+            case .openFailed:
+                return PlaybackFailure(
+                    playerError: PlayerError(
+                        code: .unsupportedFormat,
+                        message: "Could not open audio container",
+                        underlyingDescription: String(describing: decoderError)
+                    ),
+                    retryable: true
+                )
+            case .configureFailed, .propertyFailed:
+                return PlaybackFailure(
+                    playerError: PlayerError(
+                        code: .decode,
+                        message: "Could not configure audio decoding",
+                        underlyingDescription: String(describing: decoderError)
+                    ),
+                    retryable: false
+                )
+            case .sourceReadFailed:
+                return PlaybackFailure(
+                    playerError: PlayerError(
+                        code: .network,
+                        message: "Audio byte source failed while decoding",
+                        underlyingDescription: String(describing: decoderError)
+                    ),
+                    retryable: true
+                )
+            case .seekFailed:
+                return PlaybackFailure(
+                    playerError: PlayerError(
+                        code: .seekUnavailable,
+                        message: "Seeking is not available for this stream",
+                        underlyingDescription: String(describing: decoderError)
+                    ),
+                    retryable: false
+                )
+            default:
+                return PlaybackFailure(
+                    playerError: PlayerError(
+                        code: .decode,
+                        message: "Audio decoding failed",
+                        underlyingDescription: String(describing: decoderError)
+                    ),
+                    retryable: true
+                )
+            }
+        }
+        return PlaybackFailure(
+            playerError: PlayerError(
+                code: .decode,
+                message: "Audio playback failed",
+                underlyingDescription: String(describing: error)
+            ),
+            retryable: false
+        )
+    }
+
+    private func mapByteSourceError(_ error: ByteSourceError) -> PlaybackFailure {
+        switch error {
+        case .fileOpenFailed, .fileReadFailed, .invalidURL:
+            return PlaybackFailure(
+                playerError: PlayerError(
+                    code: .invalidSource,
+                    message: "Audio source is not readable",
+                    underlyingDescription: String(describing: error)
+                ),
+                retryable: false
+            )
+        default:
+            return PlaybackFailure(
+                playerError: PlayerError(
+                    code: .network,
+                    message: "Network audio request failed",
+                    underlyingDescription: String(describing: error)
+                ),
+                retryable: true
+            )
+        }
+    }
+
+    private func retryDelay(attempt: Int) -> TimeInterval {
+        let policy = configuration.retryPolicy
+        let exponent = max(0, attempt - 1)
+        let raw = policy.initialDelay * pow(2.0, Double(exponent))
+        return min(policy.maxDelay, max(0, raw))
+    }
+}

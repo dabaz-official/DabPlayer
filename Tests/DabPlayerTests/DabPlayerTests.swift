@@ -1,0 +1,480 @@
+import XCTest
+@testable import DabPlayer
+
+@MainActor
+final class DabPlayerTests: XCTestCase {
+    private func manualConfiguration(
+        startup: TimeInterval = 0.02,
+        target: TimeInterval = 1.0,
+        retryPolicy: RetryPolicy = RetryPolicy(maxRetries: 0, initialDelay: 0, maxDelay: 0)
+    ) -> DabPlayerConfiguration {
+        DabPlayerConfiguration(
+            startupBufferDuration: startup,
+            targetBufferDuration: target,
+            outputSampleRate: 44_100,
+            retryPolicy: retryPolicy
+        )
+    }
+
+    private func render(
+        _ player: DabPlayer,
+        totalFrames: Int,
+        chunkSize: Int = 4_096
+    ) throws -> StereoSamples {
+        let engine = try XCTUnwrap(player.engine)
+        var left: [Float] = []
+        var right: [Float] = []
+        while left.count < totalFrames {
+            let remaining = totalFrames - left.count
+            let chunk = try engine.renderOffline(maxFrames: min(chunkSize, remaining))
+            XCTAssertEqual(chunk.frameCount, min(chunkSize, remaining))
+            left.append(contentsOf: chunk.left)
+            right.append(contentsOf: chunk.right)
+        }
+        return StereoSamples(left: left, right: right)
+    }
+
+    private func maxAbsDiff(_ lhs: [Float], _ rhs: [Float]) -> Float {
+        let count = min(lhs.count, rhs.count)
+        var maxDiff: Float = lhs.count == rhs.count ? 0 : .infinity
+        for index in 0..<count {
+            maxDiff = max(maxDiff, abs(lhs[index] - rhs[index]))
+        }
+        return maxDiff
+    }
+
+    func testLocalMP3AndM4APlaybackThroughManualRendering() async throws {
+        let cases = ["pair_a_lame.mp3", "pair_a.m4a"]
+        for fixtureName in cases {
+            let expected = try decodeReferenceFixture(fixtureName)
+            let player = DabPlayer(configuration: manualConfiguration(), mode: .manualRendering)
+            let recorder = EventRecorder()
+            player.delegate = recorder
+            let engine = try XCTUnwrap(player.engine)
+
+            player.play(AudioEntry(id: fixtureName, source: .file(url: TestFixtures.url(fixtureName))))
+            XCTAssertEqual(player.state, .loading(entryID: fixtureName))
+            XCTAssertNil(player.currentEntry)
+            XCTAssertTrue(recorder.stateChanges.contains(.loading(entryID: fixtureName)))
+
+            let becamePlaying = await waitUntil {
+                if case .playing(let id) = player.state { return id == fixtureName }
+                return false
+            }
+            XCTAssertTrue(becamePlaying, fixtureName)
+            XCTAssertEqual(player.currentEntry?.id, fixtureName)
+            XCTAssertEqual(player.duration, 0.5, accuracy: 0.02, fixtureName)
+            XCTAssertTrue(player.isSeekable, fixtureName)
+
+            let fullyBuffered = await waitUntil {
+                engine.framesWritten >= UInt64(expected.frameCount)
+            }
+            XCTAssertTrue(fullyBuffered, fixtureName)
+            XCTAssertEqual(recorder.entryChangeIDs, [fixtureName], fixtureName)
+
+            // Let the progress timer tick once before rendering to verify
+            // bufferedTime/progress emission while playing.
+            try await Task.sleep(nanoseconds: 160_000_000)
+            let progressBeforeRender = try XCTUnwrap(recorder.progressEvents.last, fixtureName)
+            XCTAssertEqual(progressBeforeRender.duration, 0.5, accuracy: 0.02, fixtureName)
+            XCTAssertEqual(progressBeforeRender.bufferedTime ?? -1, 0.5, accuracy: 0.02, fixtureName)
+            XCTAssertEqual(progressBeforeRender.currentTime, 0, accuracy: 0.01, fixtureName)
+
+            let rendered = try render(player, totalFrames: expected.frameCount)
+            XCTAssertEqual(maxAbsDiff(rendered.left, expected.left), 0, accuracy: 1e-6, fixtureName)
+            XCTAssertEqual(maxAbsDiff(rendered.right, expected.right), 0, accuracy: 1e-6, fixtureName)
+
+            let stopped = await waitUntil {
+                player.state == .stopped
+            }
+            XCTAssertTrue(stopped, fixtureName)
+            XCTAssertNil(player.currentEntry)
+            XCTAssertEqual(recorder.queueEndedCount, 1, fixtureName)
+            XCTAssertEqual(recorder.entryChangeIDs, [fixtureName, nil], fixtureName)
+            let finalProgress = try XCTUnwrap(recorder.progressEvents.last, fixtureName)
+            XCTAssertEqual(finalProgress.currentTime, 0.5, accuracy: 0.02, fixtureName)
+            XCTAssertEqual(player.currentTime, 0, accuracy: 0.001, fixtureName)
+            XCTAssertTrue(recorder.stateChanges.contains(.stopped), fixtureName)
+            XCTAssertTrue(recorder.failures.isEmpty, fixtureName)
+        }
+    }
+
+    func testRemoteStreamingWithResolverAndLocalHTTPServer() async throws {
+        let server = try LocalTestServer()
+        defer { server.stop() }
+        let cases: [(name: String, target: TimeInterval)] = [
+            ("pair_a_lame.mp3", 1.0),
+            ("pair_a.m4a", 1.0),
+            ("markers_3s_end_moov.m4a", 4.0),
+        ]
+        for testCase in cases {
+            let expected = try decodeReferenceFixture(testCase.name)
+            let player = DabPlayer(
+                configuration: manualConfiguration(target: testCase.target),
+                mode: .manualRendering
+            )
+            let recorder = EventRecorder()
+            player.delegate = recorder
+            let engine = try XCTUnwrap(player.engine)
+            let resolverRecorder = ResolverRecorder()
+            let url = server.url(for: testCase.name)
+
+            let entry = AudioEntry(id: testCase.name, resolver: { reason in
+                resolverRecorder.record(reason)
+                return .remote(url: url, headers: ["X-Test-Header": "value"])
+            })
+            player.play(entry)
+
+            let becamePlaying = await waitUntil(timeout: 5.0) {
+                if case .playing(let id) = player.state { return id == testCase.name }
+                return false
+            }
+            XCTAssertTrue(becamePlaying, testCase.name)
+            let fullyBuffered = await waitUntil(timeout: 5.0) {
+                engine.framesWritten >= UInt64(expected.frameCount)
+            }
+            XCTAssertTrue(fullyBuffered, testCase.name)
+
+            let rendered = try render(player, totalFrames: expected.frameCount)
+            XCTAssertEqual(maxAbsDiff(rendered.left, expected.left), 0, accuracy: 1e-6, testCase.name)
+            XCTAssertEqual(maxAbsDiff(rendered.right, expected.right), 0, accuracy: 1e-6, testCase.name)
+
+            let stopped = await waitUntil(timeout: 5.0) {
+                player.state == .stopped
+            }
+            XCTAssertTrue(stopped, testCase.name)
+            XCTAssertEqual(resolverRecorder.reasons.count, 1, testCase.name)
+            if case .initialLoad = resolverRecorder.reasons.first {
+                // expected initial load
+            } else {
+                XCTFail("resolver should be called with initialLoad")
+            }
+            XCTAssertEqual(recorder.queueEndedCount, 1, testCase.name)
+            XCTAssertTrue(recorder.failures.isEmpty, testCase.name)
+        }
+    }
+
+    func testPauseResumeAndProgressFinalValues() async throws {
+        let fixtureName = "pair_a_lame.mp3"
+        let expected = try decodeReferenceFixture(fixtureName)
+        let player = DabPlayer(configuration: manualConfiguration(), mode: .manualRendering)
+        let recorder = EventRecorder()
+        player.delegate = recorder
+        let engine = try XCTUnwrap(player.engine)
+        let url = TestFixtures.url(fixtureName)
+
+        player.play(AudioEntry(id: "a", source: .file(url: url)))
+        let playing = await waitUntil {
+            if case .playing(let id) = player.state { return id == "a" }
+            return false
+        }
+        XCTAssertTrue(playing)
+        let buffered = await waitUntil { engine.framesWritten >= UInt64(expected.frameCount) }
+        XCTAssertTrue(buffered)
+
+        let firstPart = try render(player, totalFrames: 4_096)
+        XCTAssertEqual(maxAbsDiff(firstPart.left, Array(expected.left[0..<4_096])), 0, accuracy: 1e-6)
+
+        player.pause()
+        XCTAssertEqual(player.state, .paused(entryID: "a"))
+        let pausedProgress = try XCTUnwrap(recorder.progressEvents.last)
+        XCTAssertEqual(pausedProgress.currentTime, Double(4_096) / 44_100, accuracy: 0.002)
+        XCTAssertTrue(recorder.stateChanges.contains(.paused(entryID: "a")))
+
+        player.resume()
+        XCTAssertEqual(player.state, .playing(entryID: "a"))
+        let remaining = expected.frameCount - 4_096
+        let rest = try render(player, totalFrames: remaining)
+        XCTAssertEqual(maxAbsDiff(rest.left, Array(expected.left[4_096..<expected.frameCount])), 0, accuracy: 1e-6)
+
+        let stopped = await waitUntil { player.state == .stopped }
+        XCTAssertTrue(stopped)
+        XCTAssertEqual(recorder.queueEndedCount, 1)
+        let finalProgress = try XCTUnwrap(recorder.progressEvents.last)
+        XCTAssertEqual(finalProgress.currentTime, 0.5, accuracy: 0.02)
+    }
+
+    func testSeekWhilePlayingAndWhilePaused() async throws {
+        let fixtureName = "pair_a_lame.mp3"
+        let expected = try decodeReferenceFixture(fixtureName)
+        let player = DabPlayer(configuration: manualConfiguration(), mode: .manualRendering)
+        let recorder = EventRecorder()
+        player.delegate = recorder
+        let engine = try XCTUnwrap(player.engine)
+        let url = TestFixtures.url(fixtureName)
+
+        player.play(AudioEntry(id: "a", source: .file(url: url)))
+        var ready = await waitUntil {
+            if case .playing = player.state { return true }
+            return false
+        }
+        XCTAssertTrue(ready)
+        ready = await waitUntil { engine.framesWritten >= UInt64(expected.frameCount) }
+        XCTAssertTrue(ready)
+
+        let firstPart = try render(player, totalFrames: 4_096)
+        XCTAssertEqual(maxAbsDiff(firstPart.left, Array(expected.left[0..<4_096])), 0, accuracy: 1e-6)
+
+        // Seek while playing to 0.25 s.
+        player.seek(to: 0.25)
+        XCTAssertEqual(player.state, .buffering(entryID: "a"))
+        let targetFrame = Int((0.25 * 44_100).rounded())
+        let playingAfterSeek = await waitUntil {
+            if case .playing(let id) = player.state { return id == "a" }
+            return false
+        }
+        XCTAssertTrue(playingAfterSeek)
+        let remainingFrames = expected.frameCount - targetFrame
+        let bufferedAfterSeek = await waitUntil {
+            engine.framesWritten >= UInt64(remainingFrames)
+        }
+        XCTAssertTrue(bufferedAfterSeek)
+        let seeked = try render(player, totalFrames: remainingFrames)
+        XCTAssertEqual(
+            maxAbsDiff(seeked.left, Array(expected.left[targetFrame..<expected.frameCount])),
+            0,
+            accuracy: 1e-6
+        )
+        XCTAssertEqual(
+            maxAbsDiff(seeked.right, Array(expected.right[targetFrame..<expected.frameCount])),
+            0,
+            accuracy: 1e-6
+        )
+
+        let stopped = await waitUntil { player.state == .stopped }
+        XCTAssertTrue(stopped)
+        XCTAssertEqual(recorder.queueEndedCount, 1)
+        XCTAssertTrue(recorder.progressEvents.contains { progress in
+            abs(progress.currentTime - 0.25) < 0.03
+        })
+
+        // Now test seek while paused in a fresh player.
+        let pausedPlayer = DabPlayer(configuration: manualConfiguration(), mode: .manualRendering)
+        let pausedRecorder = EventRecorder()
+        pausedPlayer.delegate = pausedRecorder
+        let pausedEngine = try XCTUnwrap(pausedPlayer.engine)
+        pausedPlayer.play(AudioEntry(id: "paused", source: .file(url: url)))
+        ready = await waitUntil {
+            if case .playing = pausedPlayer.state { return true }
+            return false
+        }
+        XCTAssertTrue(ready)
+        ready = await waitUntil { pausedEngine.framesWritten >= UInt64(expected.frameCount) }
+        XCTAssertTrue(ready)
+        pausedPlayer.pause()
+        XCTAssertEqual(pausedPlayer.state, .paused(entryID: "paused"))
+
+        pausedPlayer.seek(to: 0.1)
+        XCTAssertEqual(pausedPlayer.state, .buffering(entryID: "paused"))
+        let pausedAfterSeek = await waitUntil {
+            if case .paused(let id) = pausedPlayer.state { return id == "paused" }
+            return false
+        }
+        XCTAssertTrue(pausedAfterSeek)
+        XCTAssertEqual(pausedPlayer.currentTime, 0.1, accuracy: 0.01)
+        let pausedTargetFrame = Int((0.1 * 44_100).rounded())
+        let pausedRemaining = expected.frameCount - pausedTargetFrame
+        let pausedBuffered = await waitUntil {
+            pausedEngine.framesWritten >= UInt64(pausedRemaining)
+        }
+        XCTAssertTrue(pausedBuffered)
+
+        pausedPlayer.resume()
+        XCTAssertEqual(pausedPlayer.state, .playing(entryID: "paused"))
+        let pausedSeeked = try render(pausedPlayer, totalFrames: pausedRemaining)
+        XCTAssertEqual(
+            maxAbsDiff(pausedSeeked.left, Array(expected.left[pausedTargetFrame..<expected.frameCount])),
+            0,
+            accuracy: 1e-6
+        )
+        let pausedStopped = await waitUntil { pausedPlayer.state == .stopped }
+        XCTAssertTrue(pausedStopped)
+    }
+
+    func testStopClearsStateAndEmitsFinalProgress() async throws {
+        let player = DabPlayer(configuration: manualConfiguration(), mode: .manualRendering)
+        let recorder = EventRecorder()
+        player.delegate = recorder
+        let engine = try XCTUnwrap(player.engine)
+        let expected = try decodeReferenceFixture("pair_a_lame.mp3")
+
+        player.play(AudioEntry(id: "a", source: .file(url: TestFixtures.url("pair_a_lame.mp3"))))
+        let playing = await waitUntil {
+            if case .playing = player.state { return true }
+            return false
+        }
+        XCTAssertTrue(playing)
+        _ = await waitUntil { engine.framesWritten >= UInt64(expected.frameCount) }
+        _ = try render(player, totalFrames: 2_048)
+        player.stop(clearQueue: true)
+        XCTAssertEqual(player.state, .stopped)
+        XCTAssertNil(player.currentEntry)
+        XCTAssertEqual(player.currentTime, 0)
+        XCTAssertEqual(player.duration, 0)
+        XCTAssertNil(player.bufferedTime)
+        XCTAssertFalse(player.isSeekable)
+        let finalProgress = try XCTUnwrap(recorder.progressEvents.last)
+        XCTAssertEqual(finalProgress.currentTime, Double(2_048) / 44_100, accuracy: 0.002)
+        let changes = recorder.entryChangeIDs
+        XCTAssertEqual(changes.last ?? nil, nil)
+        XCTAssertTrue(recorder.stateChanges.contains(.stopped))
+        XCTAssertEqual(recorder.queueEndedCount, 0)
+    }
+
+    func testInvalidEntryAndResolverRetry() async throws {
+        let invalidPlayer = DabPlayer(configuration: manualConfiguration(), mode: .manualRendering)
+        let invalidRecorder = EventRecorder()
+        invalidPlayer.delegate = invalidRecorder
+        invalidPlayer.play(AudioEntry(id: "bad"))
+        guard case .failed(let entryID, let error) = invalidPlayer.state else {
+            XCTFail("expected failed state for entry without source/resolver")
+            return
+        }
+        XCTAssertEqual(entryID, "bad")
+        XCTAssertEqual(error.code, .invalidSource)
+        XCTAssertNil(invalidPlayer.currentEntry)
+        XCTAssertEqual(invalidRecorder.failures.first?.code, .invalidSource)
+
+        let expected = try decodeReferenceFixture("pair_a.m4a")
+        let retryPolicy = RetryPolicy(maxRetries: 1, initialDelay: 0.02, maxDelay: 0.02)
+        let player = DabPlayer(
+            configuration: manualConfiguration(retryPolicy: retryPolicy),
+            mode: .manualRendering
+        )
+        let recorder = EventRecorder()
+        player.delegate = recorder
+        let engine = try XCTUnwrap(player.engine)
+        let resolverRecorder = ResolverRecorder()
+        let fileURL = TestFixtures.url("pair_a.m4a")
+        let entry = AudioEntry(id: "retry", resolver: { reason in
+            resolverRecorder.record(reason)
+            if case .initialLoad = reason {
+                struct FirstAttemptError: Error {}
+                throw FirstAttemptError()
+            }
+            return .file(url: fileURL)
+        })
+        player.play(entry)
+        let playing = await waitUntil(timeout: 5.0) {
+            if case .playing(let id) = player.state { return id == "retry" }
+            return false
+        }
+        XCTAssertTrue(playing)
+        let buffered = await waitUntil { engine.framesWritten >= UInt64(expected.frameCount) }
+        XCTAssertTrue(buffered)
+
+        let rendered = try render(player, totalFrames: expected.frameCount)
+        XCTAssertEqual(maxAbsDiff(rendered.left, expected.left), 0, accuracy: 1e-6)
+        let stopped = await waitUntil { player.state == .stopped }
+        XCTAssertTrue(stopped)
+
+        let reasons = resolverRecorder.reasons
+        XCTAssertEqual(reasons.count, 2)
+        if case .initialLoad = reasons[0] {
+            // expected initial load
+        } else {
+            XCTFail("first resolution should be initialLoad")
+        }
+        if case .retry(let attempt) = reasons[1] {
+            XCTAssertEqual(attempt, 1)
+        } else {
+            XCTFail("second resolution should be retry(1)")
+        }
+        XCTAssertTrue(recorder.failures.isEmpty)
+    }
+
+    func testStaleResolverIsCancelledWhenPlaybackIsReplaced() async throws {
+        let player = DabPlayer(configuration: manualConfiguration(), mode: .manualRendering)
+        let recorder = EventRecorder()
+        player.delegate = recorder
+        let slowRecorder = ResolverRecorder()
+        let localURL = TestFixtures.url("pair_a_lame.mp3")
+        let slowEntry = AudioEntry(id: "slow", resolver: { reason in
+            slowRecorder.record(reason)
+            try await Task.sleep(nanoseconds: 500_000_000)
+            return .file(url: localURL)
+        })
+        player.play(slowEntry)
+        XCTAssertEqual(player.state, .loading(entryID: "slow"))
+        try await Task.sleep(nanoseconds: 30_000_000)
+        player.play(AudioEntry(id: "fast", source: .file(url: localURL)))
+        let playing = await waitUntil(timeout: 3.0) {
+            if case .playing(let id) = player.state { return id == "fast" }
+            return false
+        }
+        XCTAssertTrue(playing)
+        let buffered = await waitUntil {
+            guard let engine = player.engine else { return false }
+            return engine.framesWritten >= 22_050
+        }
+        XCTAssertTrue(buffered)
+        _ = try render(player, totalFrames: 22_050)
+        let stopped = await waitUntil { player.state == .stopped }
+        XCTAssertTrue(stopped)
+
+        try await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertEqual(player.state, .stopped)
+        XCTAssertTrue(recorder.failures.isEmpty)
+        XCTAssertEqual(recorder.entryChangeIDs.filter { $0 == "slow" }.count, 0)
+        XCTAssertEqual(slowRecorder.reasons.count, 1)
+    }
+
+    func testVolumeAndRateClamp() {
+        let player = DabPlayer(configuration: manualConfiguration(), mode: .manualRendering)
+        XCTAssertEqual(player.volume, 1.0)
+        player.volume = 2.0
+        XCTAssertEqual(player.volume, 1.0)
+        player.volume = -1.0
+        XCTAssertEqual(player.volume, 0.0)
+        player.volume = 0.5
+        XCTAssertEqual(player.volume, 0.5)
+
+        XCTAssertEqual(player.rate, 1.0)
+        player.rate = 100
+        XCTAssertEqual(player.rate, 4.0)
+        player.rate = 0
+        XCTAssertEqual(player.rate, 0.25)
+        player.rate = 1.0
+        XCTAssertEqual(player.rate, 1.0)
+    }
+
+    func testSetQueueAutoAdvancesEntries() async throws {
+        let expectedA = try decodeReferenceFixture("pair_a_lame.mp3")
+        let expectedB = try decodeReferenceFixture("pair_b_lame.mp3")
+        let player = DabPlayer(configuration: manualConfiguration(), mode: .manualRendering)
+        let recorder = EventRecorder()
+        player.delegate = recorder
+        let engine = try XCTUnwrap(player.engine)
+        let entryA = AudioEntry(id: "a", source: .file(url: TestFixtures.url("pair_a_lame.mp3")))
+        let entryB = AudioEntry(id: "b", source: .file(url: TestFixtures.url("pair_b_lame.mp3")))
+        player.setQueue([entryA, entryB], startingAt: 0)
+
+        let playingA = await waitUntil {
+            if case .playing(let id) = player.state { return id == "a" }
+            return false
+        }
+        XCTAssertTrue(playingA)
+        var buffered = await waitUntil { engine.framesWritten >= UInt64(expectedA.frameCount) }
+        XCTAssertTrue(buffered)
+        let renderedA = try render(player, totalFrames: expectedA.frameCount)
+        XCTAssertEqual(maxAbsDiff(renderedA.left, expectedA.left), 0, accuracy: 1e-6)
+
+        let playingB = await waitUntil(timeout: 5.0) {
+            if case .playing(let id) = player.state { return id == "b" }
+            return false
+        }
+        XCTAssertTrue(playingB)
+        buffered = await waitUntil(timeout: 5.0) {
+            engine.framesWritten >= UInt64(expectedB.frameCount)
+        }
+        XCTAssertTrue(buffered)
+        let renderedB = try render(player, totalFrames: expectedB.frameCount)
+        XCTAssertEqual(maxAbsDiff(renderedB.left, expectedB.left), 0, accuracy: 1e-6)
+
+        let stopped = await waitUntil(timeout: 5.0) { player.state == .stopped }
+        XCTAssertTrue(stopped)
+        XCTAssertEqual(recorder.entryChangeIDs, ["a", "b", nil])
+        XCTAssertEqual(recorder.queueEndedCount, 1)
+        XCTAssertTrue(recorder.failures.isEmpty)
+    }
+}

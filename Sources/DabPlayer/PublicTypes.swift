@@ -1,0 +1,206 @@
+import Foundation
+
+/// Where an entry's audio bytes come from.
+public enum AudioSource: Sendable, Hashable {
+    /// A remote HTTP(S) resource. `headers` are sent with every request,
+    /// including range requests, and may contain authorization values that must
+    /// not be logged or exposed in public descriptions.
+    case remote(url: URL, headers: [String: String])
+    /// A local file URL.
+    case file(url: URL)
+}
+
+/// Why DabPlayer is asking an entry's resolver for a source.
+public enum ResolveReason: Sendable {
+    /// First load of the entry.
+    case initialLoad
+    /// Upcoming-entry prefetch. Phase 1 does not request prefetch yet; the case
+    /// is reserved for Phase 2.
+    case prefetch
+    /// A retry after a recoverable failure; `attempt` starts at 1.
+    case retry(attempt: Int)
+}
+
+/// A playable item in the player's linear queue.
+public struct AudioEntry: Identifiable, Sendable {
+    /// Caller-defined identity, unique within the active queue. Duplicate
+    /// songs or URLs must use distinct entry ids. Queue identity is by `id`.
+    public let id: String
+
+    /// Static source for fixed URLs and local files. Either `source` or
+    /// `resolver` must be present.
+    public let source: AudioSource?
+
+    /// Just-in-time source resolver. When present it is authoritative for
+    /// initial load, prefetch, and retries. A resolver must be safe to call
+    /// from a non-main task and should honor task cancellation when possible.
+    public let resolver: (@Sendable (ResolveReason) async throws -> AudioSource)?
+
+    public init(
+        id: String,
+        source: AudioSource? = nil,
+        resolver: (@Sendable (ResolveReason) async throws -> AudioSource)? = nil
+    ) {
+        self.id = id
+        self.source = source
+        self.resolver = resolver
+    }
+}
+
+/// Repeat behavior for the linear queue.
+public enum LoopMode: Sendable, Equatable {
+    /// Play through the queue once and stop.
+    case off
+    /// Repeat the current entry when it ends.
+    case one
+    /// Wrap to the queue start after the last entry.
+    case all
+}
+
+/// Public playback state.
+public enum PlayerState: Sendable, Equatable {
+    /// Nothing has been started.
+    case idle
+    /// Resolving or opening the entry before audible startup.
+    case loading(entryID: String)
+    /// Playback is stalled waiting for or retrying audio data.
+    case buffering(entryID: String)
+    /// Audio is being rendered.
+    case playing(entryID: String)
+    /// Playback is paused on an entry.
+    case paused(entryID: String)
+    /// Playback was stopped and no entry is active.
+    case stopped
+    /// A terminal failure. The host must call a transport command again.
+    case failed(entryID: String?, error: PlayerError)
+}
+
+/// Snapshot of playback timing.
+public struct PlayerProgress: Sendable, Equatable {
+    /// Current playback position in seconds on the active entry's timeline.
+    public var currentTime: TimeInterval
+    /// Active entry duration in seconds, or zero when unknown.
+    public var duration: TimeInterval
+    /// Absolute buffered-audio position on the `currentTime` timeline, or nil
+    /// when unknown/not applicable.
+    public var bufferedTime: TimeInterval?
+
+    public init(currentTime: TimeInterval, duration: TimeInterval, bufferedTime: TimeInterval? = nil) {
+        self.currentTime = currentTime
+        self.duration = duration
+        self.bufferedTime = bufferedTime
+    }
+}
+
+/// Ordered events emitted on the main actor through `DabPlayerDelegate`.
+public enum PlayerEvent: Sendable {
+    /// The public `state` property changed.
+    case stateChanged(PlayerState)
+    /// Audible entry change; `nil` when no entry is active.
+    case currentEntryChanged(entryID: String?)
+    /// Playback position snapshot. Emitted throttled while playing and as a
+    /// final value on pause, stop, seek settle, and entry completion.
+    case progress(PlayerProgress)
+    /// The queue finished with `loopMode == .off`; state then becomes stopped.
+    case queueEnded
+    /// Optional stream metadata such as ICY fields when available. Phase 1
+    /// does not emit this event yet.
+    case metadata([String: String])
+}
+
+/// Receives `DabPlayer` events on the main actor.
+@MainActor
+public protocol DabPlayerDelegate: AnyObject {
+    /// Called in event order on the main actor for every emitted player event.
+    func dabPlayer(_ player: DabPlayer, didEmit event: PlayerEvent)
+}
+
+/// Structured public playback error (never exposes `NSError`).
+public struct PlayerError: Error, Sendable, Equatable {
+    /// Coarse failure category suitable for host UI and recovery decisions.
+    public enum Code: Sendable, Equatable {
+        /// The entry has no source or resolver, or the source URL is unusable.
+        case invalidSource
+        /// The entry's asynchronous resolver threw.
+        case resolverFailed
+        /// An HTTP request or byte-source read failed.
+        case network
+        /// The container format could not be opened.
+        case unsupportedFormat
+        /// Decoding or decoder configuration failed.
+        case decode
+        /// The audio engine or output could not be configured or started.
+        case audioOutput
+        /// Seeking is unavailable for the active stream.
+        case seekUnavailable
+        /// An operation was explicitly cancelled.
+        case cancelled
+    }
+
+    /// Coarse failure category.
+    public let code: Code
+    /// Human-readable summary of the failure.
+    public let message: String
+    /// Optional diagnostic detail from the underlying failure; may be
+    /// implementation-specific and should not be shown as primary UI copy.
+    public let underlyingDescription: String?
+
+    public init(code: Code, message: String, underlyingDescription: String? = nil) {
+        self.code = code
+        self.message = message
+        self.underlyingDescription = underlyingDescription
+    }
+}
+
+/// Retry policy for recoverable resolver/network/decode failures.
+public struct RetryPolicy: Sendable, Equatable {
+    /// Number of retries after the first attempt. Zero means fail immediately.
+    public var maxRetries: Int
+    /// Delay before the first retry, in seconds.
+    public var initialDelay: TimeInterval
+    /// Upper bound for exponential retry delay, in seconds.
+    public var maxDelay: TimeInterval
+
+    public init(maxRetries: Int = 2, initialDelay: TimeInterval = 0.5, maxDelay: TimeInterval = 4.0) {
+        self.maxRetries = max(0, maxRetries)
+        self.initialDelay = max(0, initialDelay)
+        self.maxDelay = max(0, maxDelay)
+    }
+}
+
+/// Value-typed player configuration.
+public struct DabPlayerConfiguration: Sendable, Equatable {
+    /// Audio buffered before playback starts, in seconds.
+    public var startupBufferDuration: TimeInterval
+    /// Target streaming buffer duration used to size the bounded ring, in
+    /// seconds.
+    public var targetBufferDuration: TimeInterval
+    /// Opt-in policy for MP3 streams without trim metadata. Phase 1 relies on
+    /// container trim metadata only and does not apply speculative trimming;
+    /// this field is reserved for the implementation of the documented
+    /// assumption policy. Defaults to false.
+    public var assumeEncoderDelay: Bool
+    /// Output sample rate; `nil` uses hardware-native rate (or 44.1 kHz when
+    /// unavailable).
+    public var outputSampleRate: Double?
+    /// Retry policy for recoverable failures.
+    public var retryPolicy: RetryPolicy
+
+    public init(
+        startupBufferDuration: TimeInterval = 0.1,
+        targetBufferDuration: TimeInterval = 1.0,
+        assumeEncoderDelay: Bool = false,
+        outputSampleRate: Double? = nil,
+        retryPolicy: RetryPolicy = RetryPolicy()
+    ) {
+        self.startupBufferDuration = max(0, startupBufferDuration)
+        self.targetBufferDuration = max(0.01, targetBufferDuration)
+        self.assumeEncoderDelay = assumeEncoderDelay
+        if let outputSampleRate, outputSampleRate > 0 {
+            self.outputSampleRate = outputSampleRate
+        } else {
+            self.outputSampleRate = nil
+        }
+        self.retryPolicy = retryPolicy
+    }
+}

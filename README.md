@@ -5,10 +5,14 @@ the path from a remote or local audio resource to decoded PCM and speaker
 output; catalog, metadata, queue policy, persistence, and UI stay in the host
 app.
 
-> **Status:** pre-implementation. This repository currently holds the product
-> charter, public-interface draft, architecture decision, Phase 0 research
-> brief and findings, and the throwaway Phase 0 spike under `Spike/`. No
-> production package or implementation exists yet.
+> **Status:** Phase 1 in progress. The production package at the repository
+> root implements the single-entry core — local/remote MP3 and AAC/M4A
+> decoding, bounded Range streaming, buffering, pause/resume, seek,
+> volume/rate, ordered state/progress events, resolver/retry/cancellation, and
+> basic linear queue transitions. Preloaded gapless queue joins, device-level
+> real-time validation, and the remaining limits in
+> `docs/phase-1-notes.md` are follow-up work. The throwaway Phase 0 spike
+> remains under `Spike/`.
 
 ## Scope
 
@@ -67,6 +71,8 @@ network buffer -> demuxer -> decoder -> PCM ring buffer -> Deck
 - [`docs/phase-0-spike.md`](docs/phase-0-spike.md) — Phase 0 research brief
 - [`docs/phase-0-findings.md`](docs/phase-0-findings.md) — Phase 0 findings
   and recommendation for Phase 1
+- [`docs/phase-1-notes.md`](docs/phase-1-notes.md) — Phase 1 implementation
+  notes, evidence, limits, and follow-ups
 - [`docs/adr/0001-foundation.md`](docs/adr/0001-foundation.md) — architecture
   decision: standalone native streaming core with host-owned product state
 - [`docs/design-review-risks.md`](docs/design-review-risks.md) — risks and
