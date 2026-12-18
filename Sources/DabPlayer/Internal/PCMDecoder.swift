@@ -85,13 +85,15 @@ final class PCMDecoder {
     private let extFile: ExtAudioFileRef
     private var isSeekableStorage = true
 
-    init(source: any ByteSource) throws {
+    init(source: any ByteSource, preferredFileTypeHint: AudioFileTypeID? = nil) throws {
         var openedFile: AudioFileID?
         var openStatus: OSStatus = noErr
         var usedContext: DecoderCallbackContext?
         // Let AudioFile detect the container from the bytes; fall back to common
         // container hints if the generic path fails.
-        for hint in [AudioFileTypeID(0), kAudioFileMPEG4Type, kAudioFileMP3Type] {
+        let hints = preferredFileTypeHint.map { [$0] }
+            ?? [AudioFileTypeID(0), kAudioFileMPEG4Type, kAudioFileMP3Type]
+        for hint in hints {
             let candidateContext = DecoderCallbackContext(source: source)
             var candidateFile: AudioFileID?
             let status = AudioFileOpenWithCallbacks(
@@ -134,7 +136,7 @@ final class PCMDecoder {
         isSeekableStorage
     }
 
-    func configure(sampleRate: Double) throws -> PCMDecoderInfo {
+    func configure(sampleRate: Double, queryDuration: Bool = true) throws -> PCMDecoderInfo {
         guard sampleRate > 0 else {
             throw PCMDecoderError.invalidSampleRate
         }
@@ -160,6 +162,9 @@ final class PCMDecoder {
         )
         guard status == noErr else {
             throw PCMDecoderError.configureFailed(status)
+        }
+        guard queryDuration else {
+            return PCMDecoderInfo(duration: 0, isSeekable: isSeekableStorage)
         }
 
         var lengthFrames: Int64 = 0

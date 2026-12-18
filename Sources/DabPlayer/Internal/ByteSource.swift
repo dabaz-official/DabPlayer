@@ -126,6 +126,8 @@ final class HTTPRangeByteSource: ByteSource, @unchecked Sendable {
     private let lock = NSLock()
     private var blocks: [Int64: Data] = [:]
     private var cacheOrder: [Int64] = []
+    private var fetchedPayloadBytesStorage = 0
+    private var payloadRequestsStorage = 0
     let size: Int64
     let cacheCapacityBytes: Int
 
@@ -171,6 +173,20 @@ final class HTTPRangeByteSource: ByteSource, @unchecked Sendable {
             throw ByteSourceError.missingHeader("Content-Length")
         }
         self.size = resolvedSize
+    }
+
+    /// Internal observation for seek/stream tests: payload bytes received.
+    var fetchedPayloadBytes: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return fetchedPayloadBytesStorage
+    }
+
+    /// Internal observation for seek/stream tests: Range GET count served.
+    var payloadRequestCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return payloadRequestsStorage
     }
 
     func read(at offset: Int64, count: Int) throws -> Data {
@@ -246,8 +262,48 @@ final class HTTPRangeByteSource: ByteSource, @unchecked Sendable {
             let evicted = cacheOrder.removeFirst()
             blocks.removeValue(forKey: evicted)
         }
+        fetchedPayloadBytesStorage += body.count
+        payloadRequestsStorage += 1
         lock.unlock()
         return body
+    }
+}
+
+/// Maps a window starting at `startOffset` of another byte source onto a new
+/// zero-based stream. Used for byte-range MP3 seek windows.
+final class WindowedByteSource: ByteSource, @unchecked Sendable {
+    private let base: any ByteSource
+    private let startOffset: Int64
+    private let prefix: Data
+    private let readCap: Int
+    let size: Int64
+
+    init(base: any ByteSource, startOffset: Int64, prefix: Data = Data(), readCap: Int = 8_192) {
+        self.base = base
+        self.startOffset = max(0, min(startOffset, base.size))
+        self.prefix = prefix
+        self.readCap = max(1, readCap)
+        self.size = Int64(prefix.count) + (base.size - self.startOffset)
+    }
+
+    func read(at offset: Int64, count: Int) throws -> Data {
+        guard offset >= 0, count > 0, offset < size else { return Data() }
+        // The callback parser accepts short reads; capping prevents its large
+        // read-ahead request from fetching an entire compressed block window.
+        let bounded = min(count, Int(size - offset), readCap)
+        let prefixCount = Int64(prefix.count)
+        if offset < prefixCount {
+            let prefixOffset = Int(offset)
+            let fromPrefix = min(bounded, prefix.count - prefixOffset)
+            var result = prefix.subdata(in: prefixOffset..<(prefixOffset + fromPrefix))
+            let remaining = bounded - fromPrefix
+            if remaining > 0 {
+                let baseOffset = offset + Int64(fromPrefix) - prefixCount
+                result.append(try base.read(at: startOffset + baseOffset, count: remaining))
+            }
+            return result
+        }
+        return try base.read(at: startOffset + offset - prefixCount, count: bounded)
     }
 }
 

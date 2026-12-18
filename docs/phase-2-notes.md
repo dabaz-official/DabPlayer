@@ -37,6 +37,37 @@
   the current entry's end the normal loading path retries/advances. Terminal
   failure of the audible entry still follows `.failed` semantics.
 
+## MP3 byte-range HTTP seek follow-up
+
+`MP3SeekPlanner` adds a bounded-range fast path for LAME CBR (`Info` tag)
+streams when the output sample rate matches the MP3 source rate:
+
+- Reads only the head `Info`/LAME frame metadata, locates a frame chain near
+  8 frames before the target using the rational average CBR frame length, and
+  verifies consecutive MPEG Layer III headers.
+- Opens a `WindowedByteSource` starting at that anchor frame, prepending a
+  patched copy of the Info frame with the window's frame count and zeroed
+  encoder delay/padding so AudioToolbox does not scan the window to determine
+  its length or trim the window.
+- Caps callback reads at 8 KiB so AudioToolbox's large read-ahead request does
+  not fetch an entire compressed block window; the decoder discards frames to
+  the exact target frame, using the original LAME delay.
+- Falls back to the existing full-stream `ExtAudioFileSeek` for Xing/VBR
+  streams, MP3s without LAME info, mismatched output sample rate, targets too
+  close to the start, or if header verification fails.
+
+Measured on `markers_15s_lame.mp3` (241,161 bytes, 661,500 frames) seeking to
+7.25 s (frame 319,725) over local HTTP with 8 KiB blocks:
+
+| Path | Bytes before first target PCM | Range GETs | Result |
+|---|---:|---:|---|
+| Phase 0 system callback seek | 114,688 | 14 | exact position, 1.85–1.91 s at 64 KiB/s |
+| Phase 2 planner + windowed decode | 36,361 (24,576 planner + tail/head reads) | 5 | exact reference PCM for 8,192+ frames after target |
+
+The planner and facade tests verify bit-exact decoded PCM against the offline
+reference at the target frame, and assert the fast path is actually selected
+for the remote seek.
+
 ## Verification
 
 New and existing production tests (22 total) pass on macOS; ThreadSanitizer
@@ -72,5 +103,10 @@ ring test passes; generic iOS Simulator build succeeds:
   configured startup threshold; if the next stream stalls after the switch, the
   existing underrun/retry states handle it rather than waiting for the entire
   next entry.
-- **Real device validation, MP3 HTTP byte-level seek, `assumeEncoderDelay`,
-  ICY metadata, and FLAC/Ogg** remain follow-ups from Phase 1/Phase 0.
+- **MP3 fast-seek scope:** the byte-range planner requires LAME `Info` CBR,
+  equal output/source sample rate, and a target at least a warmup window into
+  the stream; other cases fall back to the scanning system seek. VBR Xing
+  without a usable planner and 48 kHz output over 44.1 kHz MP3 remain slower.
+- **Real device validation, MP3 seek for VBR/resampled streams,
+  `assumeEncoderDelay`, ICY metadata, and FLAC/Ogg** remain follow-ups from
+  Phase 1/Phase 0.

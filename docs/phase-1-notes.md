@@ -105,9 +105,10 @@ Current evidence:
 - **Audible-boundary events:** Phase 1 emits entry changes when the engine
   starts after the startup buffer, not from a render-clock boundary timestamp;
   needs device validation and likely Phase 2 refinement.
-- **MP3 HTTP seek cost:** `ExtAudioFileSeek` on callback HTTP MP3 scans forward
-  through compressed bytes (Phase 0 measurements). Byte-level MP3 seek
-  (CBR/LAME TOC + frame resync) remains a follow-up.
+- **MP3 HTTP seek cost:** Phase 2 adds a bounded byte-range planner/windowed
+  decode for LAME `Info` CBR at matching sample rates (see
+  [`phase-2-notes.md`](phase-2-notes.md)); other MP3 cases still fall back to
+  the scanning system seek.
 - **`assumeEncoderDelay`:** reserved and not applied in Phase 1; untagged MP3
   still decodes with encoder delay/padding frames.
 - **`metadata` events:** not emitted yet.

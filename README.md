@@ -10,10 +10,10 @@ app.
 > decoding, bounded Range streaming, buffering, pause/resume, seek,
 > volume/rate, ordered state/progress events, resolver/retry/cancellation —
 > and preloaded gapless queue transitions with atomic ring handoff, loop
-> modes, and non-interrupting queue edits. Device-level real-time validation
-> and the remaining limits in `docs/phase-1-notes.md` and
-> `docs/phase-2-notes.md` are follow-up work. The throwaway Phase 0 spike
-> remains under `Spike/`.
+> modes, non-interrupting queue edits, and a bounded byte-range seek planner
+> for LAME CBR MP3. Device-level real-time validation and the remaining limits
+> in `docs/phase-1-notes.md` and `docs/phase-2-notes.md` are follow-up work.
+> The throwaway Phase 0 spike remains under `Spike/`.
 
 ## Scope
 

@@ -173,9 +173,11 @@ public protocol DabPlayerDelegate: AnyObject {
   capability, and `seek(to:)` is a no-op leaving state/events unchanged when
   unavailable or no entry is active. Seeking during playback transitions
   through `.buffering` and back to `.playing`; seeking while paused settles in
-  `.paused` at the new position. Phase 0 measured that system callback MP3
-  HTTP seek scans forward through compressed bytes rather than doing a direct
-  byte-range jump (M4A uses its `moov` sample table for direct Range access).
+  `.paused` at the new position. M4A uses its `moov` sample table for direct
+  Range access. Phase 2 adds a byte-range windowed-decode seek for LAME `Info`
+  CBR MP3 when output/source sample rates match; VBR/untagged MP3 and
+  mismatched sample rates fall back to the system callback seek (which scans
+  compressed bytes forward).
 - **Phase 2 status:** single-entry trimming/decoding and queue joins are
   frame-accurate through AudioToolbox. The next entry is preloaded into a
   second bounded ring and the render callback atomically switches from the
@@ -269,10 +271,12 @@ Resolved by Phase 0:
   block cache.
 - **Trimming and gapless:** system `ExtAudioFile` honors LAME `Info` and M4A
   trim metadata; untagged MP3 requires the documented opt-in assumption.
-- **Seek accuracy:** frame-exact on the tested MP3 and M4A fixtures. Over
-  callback HTTP, M4A uses direct Range access while system MP3 seek scans
-  forward through compressed bytes, so a byte-level MP3 seek strategy or a
-  documented cost remains a Phase 1 item.
+- **Seek accuracy:** frame-exact on the tested MP3 and M4A fixtures. M4A uses
+  `moov` Range access; Phase 2 adds a bounded byte-range planner/windowed
+  decoder for LAME `Info` CBR MP3 at matching output/source sample rates
+  (36,361 bytes / 5 GETs to target PCM in the 15 s fixture versus 114,688 /
+  14 GETs scanning via system callbacks). Other MP3 cases fall back to the
+  scanned callback seek.
 
 Implemented in Phase 1 (from the Phase 0 proposals):
 

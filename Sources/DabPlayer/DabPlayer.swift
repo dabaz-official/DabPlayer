@@ -100,6 +100,10 @@ public final class DabPlayer {
         return managed[token]?.entry.id
     }
 
+    /// Internal test observation: whether the current entry's open used the
+    /// byte-range MP3 seek planner.
+    internal private(set) var lastCurrentOpenUsedFastSeek = false
+
     private var queueEntries: [AudioEntry] = []
     private var queueIndex: Int = 0
 
@@ -524,6 +528,7 @@ public final class DabPlayer {
             bufferedTime = nil
         }
 
+        lastCurrentOpenUsedFastSeek = false
         guard let engine else {
             handleFailure(
                 PlayerError(code: .audioOutput, message: "Audio engine is unavailable"),
@@ -608,7 +613,7 @@ public final class DabPlayer {
     private func handle(event: PipelineEvent, generation eventToken: UInt64) {
         guard managed[eventToken] != nil else { return }
         switch event {
-        case .opened(let openedDuration, let seekable):
+        case .opened(let openedDuration, let seekable, let fastSeekUsed):
             guard var state = managed[eventToken] else { return }
             state.duration = max(0, openedDuration)
             state.isSeekable = seekable
@@ -616,6 +621,7 @@ public final class DabPlayer {
             if eventToken == currentToken {
                 duration = state.duration
                 isSeekable = state.isSeekable
+                lastCurrentOpenUsedFastSeek = fastSeekUsed
                 updatePlaybackPosition()
             }
         case .startupReady:

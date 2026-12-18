@@ -1,7 +1,8 @@
+import AudioToolbox
 import Foundation
 
 enum PipelineEvent: Sendable {
-    case opened(duration: TimeInterval, isSeekable: Bool)
+    case opened(duration: TimeInterval, isSeekable: Bool, fastSeekUsed: Bool)
     case startupReady
     case retrying(attempt: Int, error: PlayerError, hasStarted: Bool)
     case resumed
@@ -63,19 +64,59 @@ final class PlaybackProducer: @unchecked Sendable {
                 isFirstResolve = false
                 let source = try await resolveSource(reason: reason)
                 let byteSource = try makeByteSource(source)
-                let decoder = try PCMDecoder(source: byteSource)
-                let info = try decoder.configure(sampleRate: sampleRate)
+                let resumeFrame = startFrame + framesWritten
+                let decoder: PCMDecoder
+                let openedDuration: TimeInterval
+                let openedSeekable: Bool
+                var framesToDiscard: Int64 = 0
+                var usedFastSeek = false
+                var maxOutputFrames: Int64?
+
+                if resumeFrame > 0,
+                   let plan = try MP3SeekPlanner.makePlan(
+                       source: byteSource,
+                       targetOutputFrame: resumeFrame,
+                       outputSampleRate: sampleRate
+                   ) {
+                    let windowSource = WindowedByteSource(
+                        base: byteSource,
+                        startOffset: plan.anchorByteOffset,
+                        prefix: plan.headerPrefix
+                    )
+                    let windowDecoder = try PCMDecoder(
+                        source: windowSource,
+                        preferredFileTypeHint: kAudioFileMP3Type
+                    )
+                    let windowInfo = try windowDecoder.configure(
+                        sampleRate: sampleRate,
+                        queryDuration: false
+                    )
+                    decoder = windowDecoder
+                    openedDuration = plan.duration
+                    openedSeekable = windowInfo.isSeekable
+                    framesToDiscard = plan.discardFrames
+                    usedFastSeek = true
+                    maxOutputFrames = max(0, plan.totalTrimmedFrames - startFrame)
+                } else {
+                    let fullDecoder = try PCMDecoder(source: byteSource)
+                    let info = try fullDecoder.configure(sampleRate: sampleRate)
+                    if resumeFrame > 0 {
+                        try fullDecoder.seek(toFrame: resumeFrame)
+                    }
+                    decoder = fullDecoder
+                    openedDuration = info.duration
+                    openedSeekable = info.isSeekable
+                }
                 if !didOpenOnce {
                     didOpenOnce = true
                     await onEvent(
-                        .opened(duration: info.duration, isSeekable: info.isSeekable),
+                        .opened(
+                            duration: openedDuration,
+                            isSeekable: openedSeekable,
+                            fastSeekUsed: usedFastSeek
+                        ),
                         generation
                     )
-                }
-
-                let resumeFrame = startFrame + framesWritten
-                if resumeFrame > 0 {
-                    try decoder.seek(toFrame: resumeFrame)
                 }
 
                 let chunkFrames = 4_096
@@ -83,7 +124,7 @@ final class PlaybackProducer: @unchecked Sendable {
                 var rightBuffer = [Float](repeating: 0, count: chunkFrames)
 
                 while !Task.isCancelled {
-                    let framesRead = try leftBuffer.withUnsafeMutableBufferPointer { left in
+                    var framesRead = try leftBuffer.withUnsafeMutableBufferPointer { left in
                         try rightBuffer.withUnsafeMutableBufferPointer { right in
                             try decoder.readPlanar(
                                 maxFrames: chunkFrames,
@@ -103,13 +144,40 @@ final class PlaybackProducer: @unchecked Sendable {
                         return
                     }
 
+                    var offset = 0
+                    if framesToDiscard > 0 {
+                        if Int64(framesRead) <= framesToDiscard {
+                            framesToDiscard -= Int64(framesRead)
+                            continue
+                        }
+                        offset = Int(framesToDiscard)
+                        framesToDiscard = 0
+                    }
+                    if let maxOutputFrames {
+                        let remainingAllowed = maxOutputFrames - framesWritten
+                        if remainingAllowed <= 0 {
+                            ring.markSourceEnded()
+                            if !didBecomeReady {
+                                didBecomeReady = true
+                                await onEvent(.startupReady, generation)
+                            }
+                            await onEvent(.finished(totalFrames: framesWritten), generation)
+                            return
+                        }
+                        let available = Int64(framesRead - offset)
+                        if available > remainingAllowed {
+                            framesRead = offset + Int(remainingAllowed)
+                        }
+                    }
+                    if offset >= framesRead {
+                        continue
+                    }
                     if recoveringAfterRetry {
                         recoveringAfterRetry = false
                         retryAttempt = 0
                         await onEvent(.resumed, generation)
                     }
 
-                    var offset = 0
                     while offset < framesRead {
                         if Task.isCancelled { return }
                         let written = leftBuffer.withUnsafeBufferPointer { left in
@@ -135,6 +203,15 @@ final class PlaybackProducer: @unchecked Sendable {
                                 await onEvent(.startupReady, generation)
                             }
                         }
+                    }
+                    if let maxOutputFrames, framesWritten >= maxOutputFrames {
+                        ring.markSourceEnded()
+                        if !didBecomeReady {
+                            didBecomeReady = true
+                            await onEvent(.startupReady, generation)
+                        }
+                        await onEvent(.finished(totalFrames: framesWritten), generation)
+                        return
                     }
                 }
                 return
@@ -229,6 +306,16 @@ final class PlaybackProducer: @unchecked Sendable {
     private func mapFailure(_ error: Error) -> PlaybackFailure {
         if let failure = error as? PlaybackFailure {
             return failure
+        }
+        if error is MP3SeekPlannerError {
+            return PlaybackFailure(
+                playerError: PlayerError(
+                    code: .network,
+                    message: "Network audio request failed while planning seek",
+                    underlyingDescription: String(describing: error)
+                ),
+                retryable: true
+            )
         }
         if let sourceError = error as? ByteSourceError {
             return mapByteSourceError(sourceError)
