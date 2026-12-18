@@ -13,6 +13,8 @@ final class DecodeProbeTests: XCTestCase {
             ("pair_a.m4a", 22_050),
             ("pair_b.m4a", 22_050),
             ("markers_3s_end_moov.m4a", 132_300),
+            ("markers_15s_lame.mp3", 661_500),
+            ("markers_15s_end_moov.m4a", 661_500),
         ]
         for testCase in cases {
             let pcm = try OfflineDecoder.decodeFixture(named: testCase.name)

@@ -32,6 +32,9 @@ MARKER_FRAMES = SAMPLE_RATE * MARKER_SECONDS
 LONG_SECONDS = 15
 LONG_FRAMES = SAMPLE_RATE * LONG_SECONDS
 
+LONG_MARKER_SECONDS = 15
+LONG_MARKER_FRAMES = SAMPLE_RATE * LONG_MARKER_SECONDS
+
 
 def require_tool(name: str) -> str:
     path = shutil.which(name)
@@ -243,6 +246,17 @@ def main() -> None:
             faststart=False,
         )
 
+        # Long marker track for HTTP seek latency/accuracy measurements.
+        marker_wav = Path(temp_dir) / "long_markers_15s.wav"
+        write_wav(marker_wav, MarkerTrack(LONG_MARKER_FRAMES))
+        encode_lame_mp3(lame, marker_wav, FIXTURE_DIR / "markers_15s_lame.mp3")
+        encode_aac_m4a(
+            ffmpeg,
+            marker_wav,
+            FIXTURE_DIR / "markers_15s_end_moov.m4a",
+            faststart=False,
+        )
+
     manifest: dict = {"sample_rate": SAMPLE_RATE, "fixtures": {}}
     fixtures = manifest["fixtures"]
 
@@ -252,7 +266,12 @@ def main() -> None:
             assert info["frames"] == PAIR_FRAMES, f"{wav_name}: unexpected frame count"
         fixtures[wav_name] = {"role": "source_pcm", **info}
 
-    for mp3_name in ("pair_a_lame.mp3", "pair_b_lame.mp3", "markers_3s_lame.mp3"):
+    for mp3_name in (
+        "pair_a_lame.mp3",
+        "pair_b_lame.mp3",
+        "markers_3s_lame.mp3",
+        "markers_15s_lame.mp3",
+    ):
         header = parse_mp3_header(FIXTURE_DIR / mp3_name)
         assert header.get("xing_or_info_tag") == "Info", f"{mp3_name}: missing Info tag"
         assert header.get("has_lame_tag") is True, f"{mp3_name}: missing LAME tag"
@@ -271,6 +290,7 @@ def main() -> None:
         ("markers_3s_end_moov.m4a", False),
         ("long_15s_faststart.m4a", True),
         ("long_15s_end_moov.m4a", False),
+        ("markers_15s_end_moov.m4a", False),
     ):
         atoms = parse_mp4_atoms(FIXTURE_DIR / m4a_name)
         assert atoms["moov_before_mdat"] is expect_faststart, (

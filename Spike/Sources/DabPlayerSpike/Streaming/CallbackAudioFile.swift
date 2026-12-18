@@ -6,6 +6,7 @@ public enum CallbackAudioFileError: Error, CustomStringConvertible, Sendable {
     case wrapFailed(OSStatus)
     case formatPropertyFailed(OSStatus)
     case configureFailed(OSStatus)
+    case seekFailed(OSStatus)
     case readFailed(OSStatus)
     case sourceReadFailed(String)
 
@@ -15,6 +16,7 @@ public enum CallbackAudioFileError: Error, CustomStringConvertible, Sendable {
         case .wrapFailed(let status): return "ExtAudioFileWrapAudioFileID failed: \(status)"
         case .formatPropertyFailed(let status): return "AudioFileGetProperty(DataFormat) failed: \(status)"
         case .configureFailed(let status): return "ExtAudioFileSetProperty failed: \(status)"
+        case .seekFailed(let status): return "ExtAudioFileSeek failed: \(status)"
         case .readFailed(let status): return "ExtAudioFileRead failed: \(status)"
         case .sourceReadFailed(let message): return "byte source read failed: \(message)"
         }
@@ -140,6 +142,16 @@ public final class CallbackAudioFile {
         )
         guard status == noErr else {
             throw CallbackAudioFileError.configureFailed(status)
+        }
+    }
+
+    public func seek(toFrame frame: Int64) throws {
+        guard frame >= 0 else {
+            throw CallbackAudioFileError.seekFailed(kAudioFileInvalidPacketOffsetError)
+        }
+        let status = ExtAudioFileSeek(extFile, frame)
+        guard status == noErr else {
+            throw CallbackAudioFileError.seekFailed(status)
         }
     }
 

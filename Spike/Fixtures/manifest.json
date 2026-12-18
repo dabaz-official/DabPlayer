@@ -12,6 +12,23 @@
       "moov_offset": 32,
       "role": "m4a_faststart"
     },
+    "markers_15s_end_moov.m4a": {
+      "mdat_offset": 4646,
+      "moov_before_mdat": false,
+      "moov_offset": 26981,
+      "role": "m4a_trailing_moov"
+    },
+    "markers_15s_lame.mp3": {
+      "encoder_delay_frames": 576,
+      "encoder_padding_frames": 1476,
+      "has_lame_tag": true,
+      "role": "mp3_with_lame_trim_metadata",
+      "tag_bytes": 241161,
+      "tag_flags": 15,
+      "tag_frames": 576,
+      "tag_offset": 21,
+      "xing_or_info_tag": "Info"
+    },
     "markers_3s.wav": {
       "bits_per_sample": 16,
       "channels": 1,

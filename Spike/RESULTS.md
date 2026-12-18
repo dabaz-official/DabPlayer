@@ -154,9 +154,44 @@ Notes:
 - Real-time device pacing, startup-threshold tuning vs. latency, and seek are
   not covered by this test.
 
+## HTTP seek latency and accuracy (question 6 / acceptance 4)
+
+Fixtures: `markers_15s_lame.mp3` (241,161 bytes) and
+`markers_15s_end_moov.m4a` (30,519 bytes; `mdat` at byte 4,646, trailing `moov`
+at byte 26,981). Both decode to 661,500 frames and have 20 ms 1 kHz bursts
+every 0.5 s. Server `--rate 64000` bytes/s; block source 8 KiB blocks, LRU cap
+16 blocks. The probe decodes 4,096 frames from the start, seeks to frame
+319,725 (7.25 s, in silence before the 7.5 s burst), then collects 16,384
+frames in 4,096-frame reads.
+
+| Fixture | Open | Decode 4,096 frames before seek | Seek call | First 4,096-frame chunk after seek | Total seek read (16,384 frames) | Position error | Aligned max diff |
+|---|---|---|---|---|---|---|---|
+| `markers_15s_lame.mp3` | 0.203 s; 11,785 B; 2 GET | 77,321 B cumulative; 10 GET; parser read-ahead to block 9 | < 0.001 s | 114,688 B; 14 GET; **1.85–1.91 s** | 114,688 B; 14 GET; 1.85–1.91 s | 0 frames | 0.0 |
+| `markers_15s_end_moov.m4a` | 0.207 s; 14,135 B; 2 GET (head block + 5,943 B tail covering `moov`) | 14,135 B cumulative; no extra fetch (first chunk in head block) | < 0.001 s | 8,192 B; 1 GET; **0.134–0.156 s** | 8,192 B; 1 GET; 0.135–0.147 s | 0 frames | 0.0 |
+
+- **Accuracy is exact for both formats**: the detected marker onset offset
+  matches the offline decode (`11,026` frames after the 7.25 s target), position
+  error is 0 frames, and the post-seek PCM matches the reference decode
+  bit-for-bit (`alignedMaxDiff = 0.0`).
+- **MP3 over callback AudioFile seeks by scanning, not by a byte-range jump.**
+  The seek call itself takes ~0 ms; the post-seek read fetched contiguous
+  blocks from byte 73,728 to 188,416 (14 Range requests) as the parser advanced
+  through the stream. The initial 4,096-frame read also pre-fetched 77,321
+  bytes cumulatively: AudioFile's MP3 parser reads ahead in large chunks
+  (~64 KiB). Latency therefore scales with target position and request count;
+  at 64 KiB/s this mid-file seek took ~1.9 s. A production MP3 HTTP seek needs a
+  byte-level strategy (CBR bitrate byte estimate or LAME `Info` TOC, then frame
+  sync/decode-and-discard with bit-reservoir handling), or must document the
+  linear-scan cost.
+- **M4A/AAC uses the `moov` sample table for direct Range access.** After the
+  trailing-`moov` open cost (tail fetch), seeking to 7.25 s fetched exactly one
+  8 KiB block at the target (8,192 bytes, one request, ~0.14 s). Format
+  limitation: Range support is required, and VBR MP3 without a TOC / trailing
+  moov without seekable Range will behave differently.
+- Not yet covered: VBR MP3, no-LAME-header MP3 seek, multiple/backward seek
+  points, decoder flush artifacts on long seeks, and iOS device validation.
+
 ## Remaining Phase 0 questions
 
-- Seek latency/accuracy for MP3 vs M4A over HTTP (Range support, decoder
-  flush/reset, reported position accuracy) — final technical spike item.
 - Real-time playback pacing and underrun/seek policy on a live audio device.
 - Finalize Phase 0 findings against the interface/ADR and close the risk list.

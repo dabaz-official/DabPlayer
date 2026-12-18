@@ -54,6 +54,8 @@ All source audio is synthesized: no external or copyrighted audio is used.
 | `markers_3s_end_moov.m4a` | Marker track with `mdat` before `moov` (trailing `moov`) |
 | `long_15s_faststart.m4a` | 15 s (661,500-frame) tone with `moov` before `mdat`; faststart control |
 | `long_15s_end_moov.m4a` | 15 s tone with trailing `moov`; used to measure startup bytes and latency |
+| `markers_15s_lame.mp3` | 15 s (661,500-frame) marker track as LAME-tagged MP3; HTTP seek tests |
+| `markers_15s_end_moov.m4a` | 15 s marker track as trailing-`moov` AAC/M4A; HTTP seek tests |
 
 `Fixtures/manifest.json` records frame counts, parsed LAME delay/padding values,
 and MP4 atom offsets for each generated file.
@@ -113,6 +115,13 @@ can start decoding through system frameworks:
 
 `StreamingProbeTests` starts `Scripts/local_http_server.py` on an ephemeral port
 automatically (requires `python3` on `PATH`). Limitations are spike debt: the
-block cache is unbounded, it always issues a `HEAD`, fixed block size trades
-startup bytes against request count, and it is not a production prefetch or
-buffering policy. See `RESULTS.md` for measured numbers.
+default block cache is unbounded (streaming playback uses a bounded LRU mode),
+it always issues a `HEAD`, fixed block size trades startup bytes against request
+count, and it is not a production prefetch or buffering policy. See
+`RESULTS.md` for measured numbers.
+
+`SeekProbe` (`Playback/SeekProbe.swift`) measures HTTP Range seek behavior
+through `ExtAudioFileSeek`: open cost, bytes/requests and wall-clock latency to
+the first post-seek 4,096-frame chunk, and decoded position accuracy against
+the offline decode using the marker-track fixtures. `SeekProbeTests` runs both
+MP3 and trailing-`moov` M4A cases against the throttled local server.
