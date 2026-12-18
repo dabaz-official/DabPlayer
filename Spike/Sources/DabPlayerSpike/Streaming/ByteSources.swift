@@ -37,21 +37,29 @@ public final class MemoryByteSource: RemoteByteSource, @unchecked Sendable {
 public final class BlockCachedHTTPSource: RemoteByteSource, @unchecked Sendable {
     private let url: URL
     private let blockSize: Int
+    private let maxCachedBlocks: Int?
     private let lock = NSLock()
     private var blocks: [Int64: Data] = [:]
+    private var cacheOrder: [Int64] = []
     private var fetchedBytes = 0
     private var payloadRequests = 0
     private var headRequests = 0
     private var records: [RangeFetchRecord] = []
 
     public let size: Int64
+    public let cacheCapacityBytes: Int?
 
-    public init(url: URL, blockSize: Int) throws {
+    public init(url: URL, blockSize: Int, maxCachedBlocks: Int? = nil) throws {
         guard blockSize > 0 else {
             throw HTTPRangeClientError.transport("blockSize must be positive")
         }
+        if let maxCachedBlocks, maxCachedBlocks <= 0 {
+            throw HTTPRangeClientError.transport("maxCachedBlocks must be positive")
+        }
         self.url = url
         self.blockSize = blockSize
+        self.maxCachedBlocks = maxCachedBlocks
+        self.cacheCapacityBytes = maxCachedBlocks.map { $0 * blockSize }
 
         let response = try HTTPRangeClient.head(url: url)
         guard response.statusCode == 200 else {
@@ -114,6 +122,10 @@ public final class BlockCachedHTTPSource: RemoteByteSource, @unchecked Sendable 
     private func blockData(index: Int64) throws -> Data {
         lock.lock()
         if let existing = blocks[index] {
+            if let position = cacheOrder.firstIndex(of: index) {
+                cacheOrder.remove(at: position)
+                cacheOrder.append(index)
+            }
             lock.unlock()
             return existing
         }
@@ -152,6 +164,13 @@ public final class BlockCachedHTTPSource: RemoteByteSource, @unchecked Sendable 
 
         lock.lock()
         blocks[index] = body
+        cacheOrder.append(index)
+        if let maxCachedBlocks {
+            while cacheOrder.count > maxCachedBlocks {
+                let evicted = cacheOrder.removeFirst()
+                blocks.removeValue(forKey: evicted)
+            }
+        }
         fetchedBytes += body.count
         payloadRequests += 1
         records.append(RangeFetchRecord(start: start, endInclusive: last, bytes: body.count))

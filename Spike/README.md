@@ -8,7 +8,7 @@ library and exports no production API.
 
 - `Package.swift` — Swift tools 6.0, iOS 15+ / macOS 13+, system frameworks only
 - `Sources/CSpscRing/` — tiny C target: lock-free SPSC Float32 PCM ring buffer using `<stdatomic.h>`
-- `Sources/DabPlayerSpike/` — Swift spike code (ring wrapper, HTTP Range byte sources, AudioFile/ExtAudioFile decoding probes)
+- `Sources/DabPlayerSpike/` — Swift spike code (ring wrapper, HTTP Range byte sources, AudioFile/ExtAudioFile decoding probes; `Playback/` holds the `AVAudioSourceNode` and `AVAudioPlayerNode` graphs plus the streaming playback probe)
 - `Tests/DabPlayerSpikeTests/` — spike tests
 - `Fixtures/` — generated synthetic audio fixtures and `manifest.json`
 - `Scripts/generate_fixtures.py` — regenerates `Fixtures/`
