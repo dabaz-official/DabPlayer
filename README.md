@@ -88,6 +88,19 @@ network buffer -> demuxer -> decoder -> PCM ring buffer -> Deck
   clarifications to settle during Phase 0
 - [`AGENTS.md`](AGENTS.md) — project contract, pins, commands, and gates
 
+## Verification
+
+Run the full local verification pipeline on this Mac (macOS build + tests,
+ring-buffer ThreadSanitizer, and generic iOS Simulator compile):
+
+```sh
+./Scripts/verify.sh
+```
+
+Pass individual steps (`build`, `test`, `tsan`, `ios`) to run a subset. The
+GitHub Actions workflow targets a self-hosted macOS runner and invokes this
+same script.
+
 ## Roadmap
 
 0. **Research spike** — prove remote streaming, gapless trimming at sample
