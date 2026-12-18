@@ -36,8 +36,8 @@ polish.
 
 ## Suggested setup
 
-- Work in a branch or scratch target under `/Users/dabaz/Dev/Xcode/DabPlayer`;
-  do not add production public API exports yet.
+- Work in a branch or scratch target under the repository root; do not add
+  production public API exports yet.
 - Use a local HTTP server serving fixtures you generate yourself (synthetic
   tones/clicks or tiny fixtures created with system/available tools). Do not
   depend on external music URLs or copyrighted audio.

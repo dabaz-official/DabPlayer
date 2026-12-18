@@ -223,15 +223,32 @@ attempts stay internal; only terminal failures become `.failed`.
 - **Effects:** EQ/custom nodes and frame taps are deferred to Phase 3. The
   internal graph must leave insertion points above the mixer.
 
-## Open questions after Phase 0
+## Phase 0 outcomes and remaining questions
 
-- Final graph: `AVAudioSourceNode` pull model vs `AVAudioPlayerNode` scheduled
-  buffers for exact gapless joins and a future second deck.
-- Buffer sizes and startup threshold that balance latency, underrun recovery,
-  and memory.
-- How remote M4A/AAC containers with trailing `moov` are handled without
-  downloading the whole file before first play.
+Phase 0 evidence and measurements are recorded in `phase-0-findings.md` and
+`../Spike/RESULTS.md`.
+
+Resolved by Phase 0:
+
+- **Graph:** `AVAudioSourceNode` pull with the C SPSC PCM ring is the primary
+  graph; `AVAudioPlayerNode` scheduled buffers is a validated fallback.
+- **Trailing-`moov` M4A:** handled with Range block reads (head block plus a
+  tail block covering `moov`); startup cost is measured and requires a bounded
+  block cache.
+- **Trimming and gapless:** system `ExtAudioFile` honors LAME `Info` and M4A
+  trim metadata; untagged MP3 requires the documented opt-in assumption.
+- **Seek accuracy:** frame-exact on the tested MP3 and M4A fixtures. Over
+  callback HTTP, M4A uses direct Range access while system MP3 seek scans
+  forward through compressed bytes, so a byte-level MP3 seek strategy or a
+  documented cost remains a Phase 1 item.
+
+Still open for Phase 1:
+
+- Final startup/buffer defaults (`startupBufferDuration`, `targetBufferDuration`)
+  and real-time underrun/seek policy on a live audio device.
 - Which format needs its own demux path (FLAC, Ogg Vorbis) and whether it stays
   in the core or an optional product.
 - Whether `rate` should stay in the core facade or wait for Phase 3's effects
   graph.
+- Audible-boundary event timing and the contract clarifications listed in
+  `design-review-risks.md` / `phase-0-findings.md`.

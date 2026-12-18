@@ -6,8 +6,9 @@ output; catalog, metadata, queue policy, persistence, and UI stay in the host
 app.
 
 > **Status:** pre-implementation. This repository currently holds the product
-> charter, public-interface draft, architecture decision, and Phase 0 research
-> brief. No package or implementation exists yet.
+> charter, public-interface draft, architecture decision, Phase 0 research
+> brief and findings, and the throwaway Phase 0 spike under `Spike/`. No
+> production package or implementation exists yet.
 
 ## Scope
 
@@ -64,6 +65,8 @@ network buffer -> demuxer -> decoder -> PCM ring buffer -> Deck
 
 - [`docs/interface.md`](docs/interface.md) — public API and behavioral draft
 - [`docs/phase-0-spike.md`](docs/phase-0-spike.md) — Phase 0 research brief
+- [`docs/phase-0-findings.md`](docs/phase-0-findings.md) — Phase 0 findings
+  and recommendation for Phase 1
 - [`docs/adr/0001-foundation.md`](docs/adr/0001-foundation.md) — architecture
   decision: standalone native streaming core with host-owned product state
 - [`docs/design-review-risks.md`](docs/design-review-risks.md) — risks and
@@ -80,7 +83,8 @@ network buffer -> demuxer -> decoder -> PCM ring buffer -> Deck
 2. **Queue and gapless** — preloading the next entry, sample-accurate joins,
    loop modes, and the linear queue facade.
 3. **Effects and system integration** — EQ/custom audio nodes, frame taps,
-   interruption and route-change handling; AirPlay 2 renderer evaluation.
+   interruption and route-change helpers (host owns audio-session policy);
+   AirPlay 2 renderer evaluation.
 4. **DabMix** — separate package: dual-deck crossfade, transition policy, and
    later beat-aware AutoMix research.
 

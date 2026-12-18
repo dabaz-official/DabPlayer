@@ -1,4 +1,7 @@
-# Phase 0 Spike Results (in progress)
+# Phase 0 Spike Results
+
+Final Phase 0 state (2026-12-18). The consolidated report is
+[`../docs/phase-0-findings.md`](../docs/phase-0-findings.md).
 
 Environment: macOS 27.2, Swift 6.4.2, Xcode 27.2, Python 3.15.2,
 ffmpeg 9.1, LAME 4.0. `swift test` needs
@@ -191,7 +194,9 @@ frames in 4,096-frame reads.
 - Not yet covered: VBR MP3, no-LAME-header MP3 seek, multiple/backward seek
   points, decoder flush artifacts on long seeks, and iOS device validation.
 
-## Remaining Phase 0 questions
+## Deferred to Phase 1
 
 - Real-time playback pacing and underrun/seek policy on a live audio device.
-- Finalize Phase 0 findings against the interface/ADR and close the risk list.
+- Audible-boundary event timing against the render clock.
+- VBR/no-LAME-header MP3 seek and custom byte-level MP3 HTTP seek validation.
+- Device render-callback allocation/retain audit.

@@ -53,3 +53,19 @@ crossfade or AutoMix.
 - Revisit if system frameworks cannot meet gapless/seek/buffering requirements
   without an unacceptable amount of custom demuxing, or if AirPlay renderer
   parity requires a different output architecture.
+
+## Phase 0 outcome (2026-12-18)
+
+Phase 0 evidence in [`../phase-0-findings.md`](../phase-0-findings.md) and
+[`../../Spike/RESULTS.md`](../../Spike/RESULTS.md) confirms the system-framework
+approach for MP3/AAC/M4A and selects `AVAudioSourceNode` pull with a C SPSC PCM
+ring as the primary graph; `AVAudioPlayerNode` scheduled buffers remains a
+validated fallback. Trailing-`moov` M4A is handled with Range block reads, and
+system AudioToolbox trimming honors LAME `Info` and M4A metadata (untagged MP3
+requires the opt-in assumption). System MP3 seek over callbacks scans forward
+through compressed bytes rather than jumping by byte range; a byte-level MP3
+seek strategy or documented cost is a Phase 1 item. The revisit trigger above
+is refined accordingly: revisit the container strategy if MP3 HTTP seek must
+jump without scanning, or if VBR/untested formats require custom demuxing
+beyond the block-range path. Real-time device pacing, underrun, and
+audible-boundary event timing remain Phase 1 validation items.

@@ -27,6 +27,14 @@ condition ("unacceptable amount of custom demuxing") is currently subjective.
 - Report measured numbers against those thresholds in
   `docs/phase-0-findings.md`.
 
+**Status after Phase 0:** Addressed for tested MP3/AAC/M4A paths. System
+frameworks delivered frame-exact trimming and gapless joins; trailing-`moov`
+15 s M4A opened with 13,149 bytes (2 GET + 1 HEAD) versus 242,525 bytes for
+whole-file download. Follow-ups remain: system MP3 HTTP seek scans forward
+(114,688 bytes / 14 GET for a 7.25 s seek in the 15 s fixture), and VBR/untagged
+MP3 seek was not tested. Measured baselines can serve as concrete revisit
+thresholds.
+
 ## 2. Lock-free PCM handoff on iOS 15 with Swift 6
 
 The real-time rule forbids locks and allocation in render callbacks, while the
@@ -40,6 +48,12 @@ Swift 6's `Synchronization` types (`Atomic`, `Mutex`) require newer OS versions
   a minimal C target in the package using `<stdatomic.h>`).
 - Document ownership and memory ordering of the producer/consumer sides in the
   Phase 0 findings so Phase 1 can reuse the pattern.
+
+**Status after Phase 0:** Resolved for Phase 0. The `CSpscRing` C target using
+`<stdatomic.h>` builds for macOS and compiles for generic iOS Simulator;
+concurrent wrap-around tests and a ThreadSanitizer run pass. The ownership and
+memory-ordering notes are in `Spike/README.md` and `docs/phase-0-findings.md`.
+A real-device render-callback audit remains a Phase 1 task.
 
 ## 3. Audible-boundary events versus render-thread timing
 
@@ -55,6 +69,10 @@ to what the render thread plays.
 - State whether a small scheduling delay is allowed as long as events remain in
   order, or whether the host needs an explicit "scheduled boundary" signal.
 
+**Status after Phase 0:** Still open for Phase 1 facade design. The spike used
+offline manual rendering only and did not validate main-actor boundary event
+timing against the render clock.
+
 ## 4. `skipToPrevious` semantics are ambiguous
 
 The facade exposes `skipToPrevious()`, but the queue section says previous-track
@@ -67,6 +85,12 @@ previous queue entry, and who decides.
 - Pick one owner and document the exact behavior in
   [`interface.md`](interface.md). If the host decides, the facade likely needs a
   separate `restartCurrent()` primitive or an explicit argument.
+
+**Status after Phase 0:** Still open; proposed smallest clarification in
+[`phase-0-findings.md`](phase-0-findings.md): the host owns the
+played-for-N-seconds threshold and chooses between `seek(to: 0)` and
+`skipToPrevious()`; define `skipToPrevious()` as moving to the previous queue
+entry, or restarting the current entry at the queue start.
 
 ## 5. Interruption and route-change ownership is contradictory
 
@@ -81,6 +105,9 @@ Phase 3 library item.
   helpers that the host calls. Update the roadmap or the host-responsibilities
   list so they agree.
 
+**Status after Phase 0:** Aligned by clarifying the README roadmap to
+interruption/route-change helpers while the host owns audio-session policy.
+
 ## 6. `seek(to:)` when unavailable
 
 The interface says `seek(to:)` "is a no-op/error state when unavailable". These
@@ -90,6 +117,12 @@ are two different observable behaviors.
 
 - Choose no-op or `.failed(.seekUnavailable)`, and state whether
   `isSeekable == false` suppresses the call before it reaches the facade.
+
+**Status after Phase 0:** Still open; proposed behavior in
+[`phase-0-findings.md`](phase-0-findings.md): hosts gate on `isSeekable`; when
+it is false, `seek(to:)` is a no-op that leaves state/events unchanged and does
+not emit `.failed(.seekUnavailable)`. Also note the measured format cost: MP3
+over callback HTTP scans forward, M4A jumps by Range.
 
 ## 7. Contract details to tighten before API freeze
 
@@ -110,8 +143,17 @@ are two different observable behaviors.
   final progress value is emitted and whether intermediate values may arrive
   during the seek.
 
+**Status after Phase 0:** Still open for Phase 1 API freeze; proposed
+resolutions for each bullet are listed in
+[`phase-0-findings.md`](phase-0-findings.md) (identity by `id`, sensitive
+headers never logged, absolute buffered position, silent supersession
+cancellation, per-repeat trimming, final progress emitted on the
+seek-settled state transition).
+
 ## 8. Portability nit
 
 [`phase-0-spike.md`](phase-0-spike.md) contains a machine-specific path
 (`/Users/dabaz/Dev/Xcode/DabPlayer`). Repository artifacts should stay portable;
 refer to the repository root instead.
+
+**Status after Phase 0:** Fixed; the brief now refers to the repository root.
