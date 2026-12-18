@@ -1,5 +1,17 @@
 {
   "fixtures": {
+    "long_15s_end_moov.m4a": {
+      "mdat_offset": 40,
+      "moov_before_mdat": false,
+      "moov_offset": 239223,
+      "role": "m4a_trailing_moov"
+    },
+    "long_15s_faststart.m4a": {
+      "mdat_offset": 3346,
+      "moov_before_mdat": true,
+      "moov_offset": 32,
+      "role": "m4a_faststart"
+    },
     "markers_3s.wav": {
       "bits_per_sample": 16,
       "channels": 1,

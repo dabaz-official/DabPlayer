@@ -14,6 +14,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import wave
 from pathlib import Path
 
@@ -27,6 +28,9 @@ FIXTURE_DIR = REPO_SPIKE_DIR / "Fixtures"
 PAIR_FRAMES = SAMPLE_RATE // 2  # 0.5 s = 22,050 frames
 MARKER_SECONDS = 3
 MARKER_FRAMES = SAMPLE_RATE * MARKER_SECONDS
+
+LONG_SECONDS = 15
+LONG_FRAMES = SAMPLE_RATE * LONG_SECONDS
 
 
 def require_tool(name: str) -> str:
@@ -221,6 +225,24 @@ def main() -> None:
         faststart=False,
     )
 
+    # Long fixture so trailing-moov startup cost is measurable; the WAV source is
+    # temporary and not kept in the repository.
+    with tempfile.TemporaryDirectory() as temp_dir:
+        long_wav = Path(temp_dir) / "long_15s.wav"
+        write_wav(long_wav, Tone(440.0, LONG_FRAMES, amplitude=0.25))
+        encode_aac_m4a(
+            ffmpeg,
+            long_wav,
+            FIXTURE_DIR / "long_15s_faststart.m4a",
+            faststart=True,
+        )
+        encode_aac_m4a(
+            ffmpeg,
+            long_wav,
+            FIXTURE_DIR / "long_15s_end_moov.m4a",
+            faststart=False,
+        )
+
     manifest: dict = {"sample_rate": SAMPLE_RATE, "fixtures": {}}
     fixtures = manifest["fixtures"]
 
@@ -247,6 +269,8 @@ def main() -> None:
         ("pair_b.m4a", True),
         ("markers_3s_faststart.m4a", True),
         ("markers_3s_end_moov.m4a", False),
+        ("long_15s_faststart.m4a", True),
+        ("long_15s_end_moov.m4a", False),
     ):
         atoms = parse_mp4_atoms(FIXTURE_DIR / m4a_name)
         assert atoms["moov_before_mdat"] is expect_faststart, (

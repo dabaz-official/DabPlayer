@@ -7,11 +7,13 @@ library and exports no production API.
 ## Layout
 
 - `Package.swift` — Swift tools 6.0, iOS 15+ / macOS 13+, system frameworks only
-- `Sources/DabPlayerSpike/` — spike code
+- `Sources/CSpscRing/` — tiny C target: lock-free SPSC Float32 PCM ring buffer using `<stdatomic.h>`
+- `Sources/DabPlayerSpike/` — Swift spike code (ring wrapper, HTTP Range byte sources, AudioFile/ExtAudioFile decoding probes)
 - `Tests/DabPlayerSpikeTests/` — spike tests
 - `Fixtures/` — generated synthetic audio fixtures and `manifest.json`
 - `Scripts/generate_fixtures.py` — regenerates `Fixtures/`
 - `Scripts/local_http_server.py` — local Range-capable HTTP server
+- `RESULTS.md` — measured Phase 0 evidence so far
 
 ## Commands
 
@@ -50,6 +52,8 @@ All source audio is synthesized: no external or copyrighted audio is used.
 | `pair_a.m4a`, `pair_b.m4a` | AAC/M4A pairs with `moov` before `mdat` (faststart) |
 | `markers_3s_faststart.m4a` | Marker track with `moov` before `mdat` |
 | `markers_3s_end_moov.m4a` | Marker track with `mdat` before `moov` (trailing `moov`) |
+| `long_15s_faststart.m4a` | 15 s (661,500-frame) tone with `moov` before `mdat`; faststart control |
+| `long_15s_end_moov.m4a` | 15 s tone with trailing `moov`; used to measure startup bytes and latency |
 
 `Fixtures/manifest.json` records frame counts, parsed LAME delay/padding values,
 and MP4 atom offsets for each generated file.
@@ -67,3 +71,48 @@ curl -i -H 'Range: bytes=100-199' http://127.0.0.1:8765/pair_a_lame.mp3
 Options: `--root DIR`, `--bind ADDR`, `--port PORT` (`0` picks a free port),
 `--rate BYTES_PER_SECOND` to throttle bodies for buffering measurements, and
 `--quiet`. It supports `GET`, `HEAD`, and a single byte range per request.
+
+## Lock-free PCM ring
+
+`CSpscRing` is a small C target because Swift 6's `Synchronization` types
+(`Atomic`, `Mutex`) require iOS 18 / macOS 15, while the project targets iOS 15+
+with system frameworks only (and `os_unfair_lock` is still a lock).
+
+Ownership and memory ordering:
+
+- One producer thread calls `DRPCMRingBufferWrite`; one consumer thread (the
+  render callback) calls `DRPCMRingBufferRead`. Create/destroy happen on the
+  owner thread, never in the render callback.
+- `writeIndex` is producer-owned; `readIndex` is consumer-owned. Both are
+  free-running `uint64_t` frame counters; the buffer position is `counter & mask`
+  with a power-of-two capacity.
+- Producer: relaxed load of `writeIndex`, acquire load of `readIndex`, copy
+  samples, release store of `writeIndex`.
+- Consumer: relaxed load of `readIndex`, acquire load of `writeIndex`, copy
+  samples, release store of `readIndex`.
+- Write/read perform no allocation and take no locks. The Swift pointer-based
+  `write`/`read` wrappers are the real-time-safe surface; array helpers allocate
+  and are for tests only.
+- Verified with a concurrent producer/consumer test and a ThreadSanitizer run
+  (`swift test --sanitize=thread --filter PCMRingBufferTests`).
+
+## M4A streaming probe
+
+`Sources/DabPlayerSpike/Streaming/` measures how M4A files with a trailing `moov`
+can start decoding through system frameworks:
+
+- `HTTPRangeClient` — synchronous GET/HEAD/single-Range helper (spike only)
+- `MemoryByteSource` / `BlockCachedHTTPSource` — random-access byte sources for
+  `AudioFileOpenWithCallbacks`; the block source does a `HEAD` for size and lazy
+  fixed-size Range GETs with an in-memory cache
+- `CallbackAudioFile` — wraps `AudioFileOpenWithCallbacks` +
+  `ExtAudioFileWrapAudioFileID` + Float32 PCM client format
+- `StreamingProbe` — measures bytes fetched and time to first non-zero PCM for
+  whole-file download vs block-cached Range reads, and decodes the full file to
+  verify frame counts
+
+`StreamingProbeTests` starts `Scripts/local_http_server.py` on an ephemeral port
+automatically (requires `python3` on `PATH`). Limitations are spike debt: the
+block cache is unbounded, it always issues a `HEAD`, fixed block size trades
+startup bytes against request count, and it is not a production prefetch or
+buffering policy. See `RESULTS.md` for measured numbers.

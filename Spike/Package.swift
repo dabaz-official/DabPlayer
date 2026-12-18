@@ -11,7 +11,8 @@ let package = Package(
         .library(name: "DabPlayerSpike", targets: ["DabPlayerSpike"])
     ],
     targets: [
-        .target(name: "DabPlayerSpike"),
+        .target(name: "CSpscRing"),
+        .target(name: "DabPlayerSpike", dependencies: ["CSpscRing"]),
         .testTarget(name: "DabPlayerSpikeTests", dependencies: ["DabPlayerSpike"])
     ]
 )
