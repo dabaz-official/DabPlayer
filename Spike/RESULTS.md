@@ -76,6 +76,28 @@ Notes:
 Caveat: untagged MP3 has no reliable trim metadata and decodes all 24,192
 frames; that matches the interface draft's opt-in assumption policy.
 
+## Gapless offline joins (question 3 / acceptance 3)
+
+Two-track queues rendered offline through `AVAudioSourceNode` manual rendering
+(`GaplessJoinTests`). Both pairs decode each clip to exactly 22,050 frames
+(trim metadata honored), so the expected join is 44,100 frames:
+
+| Pair | Total rendered | Max diff vs decoded concat | 440 Hz / 880 Hz energy before boundary | 440 Hz / 880 Hz energy after boundary |
+|---|---:|---:|---|---|
+| LAME MP3 (`pair_a_lame.mp3` → `pair_b_lame.mp3`) | 44,100 | 0.0 | 242.7 / 5.0 | 6.8 / 243.9 |
+| AAC/M4A (`pair_a.m4a` → `pair_b.m4a`) | 44,100 | 0.0 | 255.3 / 5.2 | 7.2 / 256.5 |
+
+- No silence, dropped frames, or duplicated frames at frame 22,049 → 22,050;
+  every 256-frame window within +/- 2,048 frames stays at tone level, and the
+  440 Hz → 880 Hz marker switches exactly at the boundary.
+- No-LAME-header MP3s decode to 24,192 frames each. Naively joining them
+  renders 48,384 frames with a measured 2,142-frame (~48.6 ms) gap
+  (`gapRMS = 0.000302` vs `toneRMS = 0.3359`, about -61 dB). Applying the
+  explicit opt-in assumption (576 leading + 1,566 trailing frames per clip,
+  matching the fixture encoder's LAME defaults) yields 44,100 frames and
+  restores the frequency marker at 22,050. This assumption is only safe when
+  the host opts in and the encoder defaults are known to match.
+
 ## Graph comparison (question 4)
 
 Compared `AVAudioSourceNode` pulling from `CSpscRing` (graph A) against
@@ -135,6 +157,6 @@ Notes:
 ## Remaining Phase 0 questions
 
 - Seek latency/accuracy for MP3 vs M4A over HTTP (Range support, decoder
-  flush/reset, reported position accuracy).
+  flush/reset, reported position accuracy) — final technical spike item.
 - Real-time playback pacing and underrun/seek policy on a live audio device.
 - Finalize Phase 0 findings against the interface/ADR and close the risk list.
