@@ -1,0 +1,92 @@
+# DabPlayer
+
+A native Swift audio streaming and playback engine for iOS and macOS. It owns
+the path from a remote or local audio resource to decoded PCM and speaker
+output; catalog, metadata, queue policy, persistence, and UI stay in the host
+app.
+
+> **Status:** pre-implementation. This repository currently holds the product
+> charter, public-interface draft, architecture decision, and Phase 0 research
+> brief. No package or implementation exists yet.
+
+## Scope
+
+DabPlayer owns:
+
+- resolving or refreshing an audio resource through a host-provided resolver
+- HTTP streaming, range requests, buffering, and reconnect policy
+- demuxing and decoding to a single PCM format
+- sample-accurate scheduling, seeking, rate, volume, and loop modes
+- gapless playback, including encoder-delay and padding trimming
+- a linear playback queue with just-in-time next-track preloading
+- a main-actor playback facade with state, progress, and error events
+
+DabPlayer deliberately does not own:
+
+- NetEase login, catalog, song metadata, song URLs, or encryption
+- History, Continue Playing, or a host's layered queue policy
+- lyrics, artwork, SwiftUI views, or design tokens
+- `MPNowPlayingInfoCenter`, remote commands, or audio-session policy
+- crossfade, beat matching, or AutoMix; those belong to a future `DabMix`
+  module built on top of DabPlayer
+
+## Platform and stack
+
+- Swift package, Swift 6 language mode, Swift Package Manager
+- iOS 15+ and macOS 13+
+- `AVAudioEngine`, `AudioToolbox`, CoreAudio, Foundation URL loading
+- No third-party media dependencies in the core
+
+## Architecture at a glance
+
+```
+AudioSource / resolver
+        |
+        v
+network buffer -> demuxer -> decoder -> PCM ring buffer -> Deck
+                                                             |
+                                                             v
+                                                  AVAudioEngine + output
+
+                      main-actor DabPlayer facade
+                 transport | queue | state | events
+```
+
+- **Deck** is the playback channel abstraction. The first milestone ships one
+  active deck; the same boundary later supports a second deck for `DabMix`.
+- **Host boundary:** DabMusic adapts `PlayerEngine` to DabPlayer and keeps its
+  own queue semantics, History threshold, persistence, NetEase URL refresh,
+  lyrics, and Now Playing integration.
+- **Source boundary:** expiring CDN URLs are resolved through a caller-supplied
+  async resolver, so the core never depends on a music service.
+
+## Documents
+
+- [`docs/interface.md`](docs/interface.md) — public API and behavioral draft
+- [`docs/phase-0-spike.md`](docs/phase-0-spike.md) — Phase 0 research brief
+- [`docs/adr/0001-foundation.md`](docs/adr/0001-foundation.md) — architecture
+  decision: standalone native streaming core with host-owned product state
+- [`AGENTS.md`](AGENTS.md) — project contract, pins, commands, and gates
+
+## Roadmap
+
+0. **Research spike** — prove remote streaming, gapless trimming at sample
+   accuracy, offline manual-rendering tests, and seek behavior with system
+   frameworks.
+1. **Core streaming** — single-entry remote and local playback, buffering,
+   pause/resume, seek, rate, volume, state and events; MP3 and AAC/M4A first.
+2. **Queue and gapless** — preloading the next entry, sample-accurate joins,
+   loop modes, and the linear queue facade.
+3. **Effects and system integration** — EQ/custom audio nodes, frame taps,
+   interruption and route-change handling; AirPlay 2 renderer evaluation.
+4. **DabMix** — separate package: dual-deck crossfade, transition policy, and
+   later beat-aware AutoMix research.
+
+Formats beyond MP3/AAC/M4A (FLAC, then Ogg Vorbis) and AirPlay renderer output
+are evaluated after the core is stable.
+
+## Reference
+
+[AudioStreaming](https://github.com/dimitris-c/AudioStreaming) (MIT) was
+reviewed as a reference for feature scope and behavior. DabPlayer is an
+independent implementation and does not include AudioStreaming source code.
