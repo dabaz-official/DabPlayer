@@ -1,0 +1,96 @@
+{
+  "fixtures": {
+    "markers_3s.wav": {
+      "bits_per_sample": 16,
+      "channels": 1,
+      "duration_seconds": 3.0,
+      "frames": 132300,
+      "role": "source_pcm",
+      "sample_rate": 44100
+    },
+    "markers_3s_end_moov.m4a": {
+      "mdat_offset": 40,
+      "moov_before_mdat": false,
+      "moov_offset": 4718,
+      "role": "m4a_trailing_moov"
+    },
+    "markers_3s_faststart.m4a": {
+      "mdat_offset": 1282,
+      "moov_before_mdat": true,
+      "moov_offset": 32,
+      "role": "m4a_faststart"
+    },
+    "markers_3s_lame.mp3": {
+      "encoder_delay_frames": 576,
+      "encoder_padding_frames": 756,
+      "has_lame_tag": true,
+      "role": "mp3_with_lame_trim_metadata",
+      "tag_bytes": 48900,
+      "tag_flags": 15,
+      "tag_frames": 116,
+      "tag_offset": 21,
+      "xing_or_info_tag": "Info"
+    },
+    "pair_a.m4a": {
+      "mdat_offset": 850,
+      "moov_before_mdat": true,
+      "moov_offset": 32,
+      "role": "m4a_faststart"
+    },
+    "pair_a.wav": {
+      "bits_per_sample": 16,
+      "channels": 1,
+      "duration_seconds": 0.5,
+      "frames": 22050,
+      "role": "source_pcm",
+      "sample_rate": 44100
+    },
+    "pair_a_lame.mp3": {
+      "encoder_delay_frames": 576,
+      "encoder_padding_frames": 1566,
+      "has_lame_tag": true,
+      "role": "mp3_with_lame_trim_metadata",
+      "tag_bytes": 9194,
+      "tag_flags": 15,
+      "tag_frames": 21,
+      "tag_offset": 21,
+      "xing_or_info_tag": "Info"
+    },
+    "pair_a_no_lame_header.mp3": {
+      "has_lame_tag": false,
+      "role": "mp3_without_trim_metadata",
+      "xing_or_info_tag": null
+    },
+    "pair_b.m4a": {
+      "mdat_offset": 850,
+      "moov_before_mdat": true,
+      "moov_offset": 32,
+      "role": "m4a_faststart"
+    },
+    "pair_b.wav": {
+      "bits_per_sample": 16,
+      "channels": 1,
+      "duration_seconds": 0.5,
+      "frames": 22050,
+      "role": "source_pcm",
+      "sample_rate": 44100
+    },
+    "pair_b_lame.mp3": {
+      "encoder_delay_frames": 576,
+      "encoder_padding_frames": 1566,
+      "has_lame_tag": true,
+      "role": "mp3_with_lame_trim_metadata",
+      "tag_bytes": 9194,
+      "tag_flags": 15,
+      "tag_frames": 21,
+      "tag_offset": 21,
+      "xing_or_info_tag": "Info"
+    },
+    "pair_b_no_lame_header.mp3": {
+      "has_lame_tag": false,
+      "role": "mp3_without_trim_metadata",
+      "xing_or_info_tag": null
+    }
+  },
+  "sample_rate": 44100
+}
