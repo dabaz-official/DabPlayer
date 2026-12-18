@@ -11,8 +11,9 @@ app.
 > volume/rate, ordered state/progress events, resolver/retry/cancellation —
 > preloaded gapless queue transitions with atomic ring handoff, loop modes,
 > non-interrupting queue edits, a bounded byte-range seek planner for LAME CBR
-> MP3, and the first Phase 3 effects slice: parametric equalizer bands and a
-> mixed-output audio frame tap. Device-level real-time validation and the
+> MP3, and Phase 3 effects: parametric equalizer bands, host-provided
+> `AVAudioUnit` effect nodes, and a mixed-output audio frame tap.
+> Device-level real-time validation and the
 > remaining limits in `docs/phase-1-notes.md`, `docs/phase-2-notes.md`, and
 > `docs/phase-3-notes.md` are follow-up work. The throwaway Phase 0 spike
 > remains under `Spike/`.

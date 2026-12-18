@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 
 private struct ManagedRingState {
@@ -86,6 +87,22 @@ public final class DabPlayer {
             equalizerBandsStorage = clamped
             engine?.setEqualizerBands(clamped)
         }
+    }
+
+    /// Host-provided effect units installed after the built-in time-pitch and
+    /// equalizer chain, in the order supplied. Units must be compatible with
+    /// the player's stereo output format and must not be attached to another
+    /// engine while installed here.
+    public private(set) var customAudioUnits: [AVAudioUnit] = []
+
+    /// Replace the custom effect-unit chain. Duplicate unit instances are
+    /// collapsed to their first occurrence; passing an empty array detaches
+    /// all custom units and restores the direct chain.
+    public func setCustomAudioUnits(_ units: [AVAudioUnit]) {
+        var seen = Set<ObjectIdentifier>()
+        let unique = units.filter { seen.insert(ObjectIdentifier($0)).inserted }
+        customAudioUnits = unique
+        engine?.setCustomAudioUnits(unique)
     }
 
     /// Optional mixed-output PCM frame tap for hosts (for example a

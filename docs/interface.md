@@ -263,16 +263,23 @@ public typealias AudioFrameTap = @Sendable (
 
 // On DabPlayer:
 public var equalizerBands: [EqualizerBand] // max 16; empty = direct path
+public private(set) var customAudioUnits: [AVAudioUnit]
+public func setCustomAudioUnits(_ units: [AVAudioUnit])
 public var audioTap: AudioFrameTap?        // mixed stereo output; nil removes
 ```
 
 - EQ bands are applied to the mixed stereo output through an internal
   `AVAudioUnitEQ`; an empty array disables EQ and restores the direct output
   path. Changing bands while playing rewires the graph (brief interruption).
+- Custom host-created `AVAudioUnit` effect nodes are deduplicated by instance,
+  attached while installed, ordered after the built-in time-pitch/EQ nodes and
+  before the main mixer, and detached when removed. Hosts must provide
+  stereo-format-compatible units and must not attach the same unit to another
+  engine while installed.
 - The audio tap is installed post-EQ on the main mixer. The callback runs on
   the audio tap queue with pointers valid only for the callback duration;
   handlers must keep work short and non-blocking.
-- Custom host `AVAudioNode` insertion, smooth live EQ updates, and
+- Smooth live EQ/parameter updates, custom-node per-node bypass/automation, and
   interruption/route-change helpers remain follow-ups.
 
 ## Host responsibilities
@@ -286,9 +293,10 @@ public var audioTap: AudioFrameTap?        // mixed stereo output; nil removes
   audio URLs; library events contain entry ids, not host song objects.
 - **Queue policy:** Source queue, manual Queue, Continue Playing, History, and
   persistence remain in the host.
-- **Effects:** Phase 3 provides built-in parametric EQ bands and a mixed-output
-  frame tap; custom host nodes and smooth live parameter updates remain
-  follow-ups. The internal graph leaves insertion points above the mixer.
+- **Effects:** Phase 3 provides built-in parametric EQ bands, host-provided
+  `AVAudioUnit` effect nodes, and a mixed-output frame tap; smooth live
+  parameter updates remain follow-ups. The internal graph leaves insertion
+  points above the mixer.
 
 ## Phase 0 outcomes and remaining questions
 

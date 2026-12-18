@@ -50,6 +50,8 @@ final class PlaybackEngine: @unchecked Sendable {
     private var equalizerAttached = false
     private var equalizerConnected = false
     private var equalizerBands: [EqualizerBand] = []
+    private var customUnits: [AVAudioUnit] = []
+    private var customUnitsConnected = false
     private var audioTapHandler: AudioFrameTap?
     private var audioTapInstalled = false
     private var manualModeEnabled = false
@@ -154,6 +156,12 @@ final class PlaybackEngine: @unchecked Sendable {
             engine.disconnectNodeOutput(equalizer)
             equalizerConnected = false
         }
+        if customUnitsConnected {
+            for unit in customUnits {
+                engine.disconnectNodeOutput(unit)
+            }
+            customUnitsConnected = false
+        }
     }
 
     private func configureGraphConnections() {
@@ -178,6 +186,13 @@ final class PlaybackEngine: @unchecked Sendable {
             engine.connect(previous, to: equalizer, format: format)
             previous = equalizer
             equalizerConnected = true
+        }
+        if !customUnits.isEmpty {
+            for unit in customUnits {
+                engine.connect(previous, to: unit, format: format)
+                previous = unit
+            }
+            customUnitsConnected = true
         }
         engine.connect(previous, to: engine.mainMixerNode, format: format)
     }
@@ -253,6 +268,47 @@ final class PlaybackEngine: @unchecked Sendable {
         guard clamped != equalizerBands else { return }
         equalizerBands = clamped
         rewireGraphPreservingState()
+    }
+
+    /// Replaces host-provided effect units in the chain after the built-in
+    /// time-pitch/equalizer nodes and before the main mixer. Units are attached
+    /// to this engine while installed; removing them detaches them.
+    func setCustomAudioUnits(_ units: [AVAudioUnit]) {
+        let oldIDs = customUnits.map { ObjectIdentifier($0) }
+        let newIDs = units.map { ObjectIdentifier($0) }
+        guard oldIDs != newIDs else { return }
+
+        let oldSet = Set(oldIDs)
+        let newSet = Set(newIDs)
+        if sourceNode == nil {
+            for old in customUnits where !newSet.contains(ObjectIdentifier(old)) {
+                engine.detach(old)
+            }
+            for unit in units where !oldSet.contains(ObjectIdentifier(unit)) {
+                engine.attach(unit)
+            }
+            customUnits = units
+            return
+        }
+
+        let wasRunning = engine.isRunning
+        if wasRunning {
+            engine.stop()
+        }
+        disconnectGraphConnections()
+        for old in customUnits where !newSet.contains(ObjectIdentifier(old)) {
+            engine.detach(old)
+        }
+        for unit in units where !oldSet.contains(ObjectIdentifier(unit)) {
+            engine.attach(unit)
+        }
+        customUnits = units
+        configureGraphConnections()
+        engine.mainMixerNode.outputVolume = volumeStorage
+        engine.prepare()
+        if wasRunning {
+            try? engine.start()
+        }
     }
 
     /// Installs or removes the mixed-output frame tap. The handler is called on

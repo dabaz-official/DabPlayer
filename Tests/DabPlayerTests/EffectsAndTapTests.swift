@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 @testable import DabPlayer
 
@@ -150,6 +151,53 @@ final class EffectsAndTapTests: XCTestCase {
         let bands = (0..<20).map { EqualizerBand(frequency: Float(100 + $0 * 500), gain: 0) }
         player.equalizerBands = bands
         XCTAssertEqual(player.equalizerBands.count, PlayerEffectLimits.maxEqualizerBands)
+    }
+
+    func testCustomAudioUnitsInsertionAndLiveClear() async throws {
+        let reference = try decodeReferenceFixture("pair_a_lame.mp3")
+        let player = DabPlayer(configuration: manualConfiguration(), mode: .manualRendering)
+        let engine = try XCTUnwrap(player.engine)
+        let recorder = EventRecorder()
+        player.delegate = recorder
+
+        let customEQ = AVAudioUnitEQ(numberOfBands: 1)
+        let band = customEQ.bands[0]
+        band.filterType = .parametric
+        band.frequency = 440
+        band.bandwidth = 0.5
+        band.gain = -24
+        band.bypass = false
+        player.setCustomAudioUnits([customEQ, customEQ])
+        XCTAssertEqual(player.customAudioUnits.count, 1)
+        XCTAssertTrue(player.customAudioUnits.first === customEQ)
+
+        player.play(AudioEntry(id: "custom", source: .file(url: TestFixtures.url("pair_a_lame.mp3"))))
+        let playing = await waitUntil(timeout: 5.0) {
+            if case .playing(let id) = player.state { return id == "custom" }
+            return false
+        }
+        XCTAssertTrue(playing)
+        let buffered = await waitUntil(timeout: 5.0) {
+            engine.framesWritten >= UInt64(reference.frameCount)
+        }
+        XCTAssertTrue(buffered)
+
+        let firstChunk = try renderFrames(player, count: 8_192)
+        let referenceRMS = rms(Array(reference.left[4_096..<8_192]))
+        let renderedRMS = rms(Array(firstChunk.left[4_096..<8_192]))
+        XCTAssertLessThan(renderedRMS, referenceRMS * 0.3)
+
+        player.setCustomAudioUnits([])
+        XCTAssertTrue(player.customAudioUnits.isEmpty)
+        XCTAssertEqual(player.state, .playing(entryID: "custom"))
+        let restCount = reference.frameCount - 8_192
+        let rest = try renderFrames(player, count: restCount)
+        XCTAssertEqual(rest.left, Array(reference.left[8_192..<reference.frameCount]))
+        XCTAssertEqual(rest.right, Array(reference.right[8_192..<reference.frameCount]))
+
+        let stopped = await waitUntil(timeout: 5.0) { player.state == .stopped }
+        XCTAssertTrue(stopped)
+        XCTAssertTrue(recorder.failures.isEmpty)
     }
 
     private func renderFrames(_ player: DabPlayer, count: Int) throws -> StereoSamples {
