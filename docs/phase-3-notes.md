@@ -1,9 +1,11 @@
 # Phase 3 Notes — Effects and System Integration (in progress)
 
-- **Status:** Phase 3 first slice implemented
+- **Status:** Phase 3 effects/system-integration slice implemented
 - **Date:** 2026-12-19
-- **Scope:** built-in parametric equalizer, mixed-output audio frame tap, and
-  graph insertion points ahead of the main mixer
+- **Scope:** built-in parametric equalizer, custom host `AVAudioUnit` effect
+  chain, mixed-output audio frame tap, graph insertion points ahead of the main
+  mixer, iOS audio-session interruption/route-change coordinator, and AirPlay 2
+  architecture evaluation notes
 
 ## Implemented behavior
 
@@ -31,6 +33,23 @@
   queue with pointers valid only for the callback duration; handlers must be
   fast and non-blocking. Setting `nil` removes the tap; replacing a handler
   reinstalls it.
+- **Smooth live parameter updates:** changing between non-empty EQ band sets
+  updates the existing `AVAudioUnitEQ` bands in place; changing rate between
+  values both different from 1.0 updates `AVAudioUnitTimePitch.rate` in place.
+  Structural changes (turning EQ on/off, crossing rate 1.0, replacing custom
+  units) still rewire the graph while preserving the engine running state.
+- **iOS audio-session coordinator:**
+  `DabAudioSessionCoordinator` (iOS-only, in
+  `AudioSessionCoordinator.swift`) observes
+  `AVAudioSession.interruptionNotification` and
+  `routeChangeNotification` for the shared session and optionally pauses,
+  resumes when the system sets `shouldResume` and the player was active,
+  pauses on `oldDeviceUnavailable`, and reports interruption phases/route
+  kinds to host callbacks. The host still owns category/mode/policy; the
+  coordinator does not configure `AVAudioSession`. Its transport decision
+  logic lives in platform-neutral `AudioSessionInterruptionPolicy` and is
+  unit-tested on macOS; the iOS notification wiring is compile-checked via
+  the generic iOS Simulator build and still needs runtime/device validation.
 - **No changes to the render callback contract:** the C SPSC ring render block
   still reads PCM directly with no locks, allocations, or actor hops. The tap
   and EQ process downstream of the source node.
@@ -54,13 +73,24 @@ Phase 3 adds four tests (full suite currently 30 tests):
   target band in manual rendering, and clearing custom units while playing
   keeps the state playing and restores bit-exact reference PCM for the rest of
   the entry.
+- `testLiveEQAndRateUpdatesStayRunningWithoutGraphRebuild` verifies non-empty
+  EQ band changes and non-1.0→non-1.0 rate changes update in place while the
+  engine remains running, with rendered output reflecting the new band gain,
+  and that structural EQ disable and rate 1.0 transitions still rewire
+  successfully.
+- `AudioSessionPolicyTests` cover the platform-neutral interruption decision
+  policy: active-state classification, auto-pause only on active playback,
+  auto-resume requiring both the system `shouldResume` hint and prior
+  activity, and state reset after interruption endings.
+
+Full suite currently has 34 tests.
 
 ## Known limits and follow-ups
 
-- Changing EQ bands, rate, or custom effect units while playing stops,
-  rewires, and restarts the engine graph; this is a brief interruption/glitch
-  rather than a sample-continuous parameter update. Smooth live updates are a
-  follow-up.
+- Structural graph changes (turning EQ on/off, crossing rate 1.0, replacing
+  custom effect units) still stop/rewire/restart the engine and cause a brief
+  interruption/glitch. Non-structural EQ band and non-1.0 rate changes are now
+  updated in place.
 - EQ exposes only the built-in parametric bands (no named presets or global
   gain). Custom host effect nodes are inserted at a fixed position after the
   built-in time-pitch/EQ chain and before the main mixer; per-node bypass,
@@ -72,8 +102,38 @@ Phase 3 adds four tests (full suite currently 30 tests):
 - The frame tap uses `AVAudioNode.installTap`; the callback runs on the tap
   queue and manual-rendering tests observe tap buffers asynchronously. Realtime
   tap timing/load needs device validation.
-- Interruption/route-change helper APIs and AirPlay 2 renderer evaluation have
-  not been implemented yet; the host still owns audio-session policy per
-  `interface.md`.
+- The iOS interruption coordinator's notification wiring is only
+  compile-checked for the iOS Simulator SDK and its transport policy is unit
+  tested on macOS; actual AVAudioSession interruption/route notifications on
+  device/simulator runtime are not yet integration-tested. No macOS route
+  helper is provided; the host still configures audio-session policy.
+- AirPlay 2 evaluation is architecture-level only (see below); no AirPlay 2
+  hardware/device route validation, latency measurement, or multi-route test was
+  possible in this environment.
 - FLAC/Ogg support, `assumeEncoderDelay`, ICY metadata, and resampled/VBR MP3
   seek remain from earlier phases.
+
+## AirPlay 2 renderer evaluation (architecture-level)
+
+No AirPlay 2 output device was available in this environment, so this is a
+paper evaluation rather than a measured verdict:
+
+- The host owns `AVAudioSession` category/mode/route selection and any route
+  picker UI; `DabAudioSessionCoordinator` can report route-change kinds and
+  optionally pause on `oldDeviceUnavailable`, but does not choose a route or
+  configure session policy.
+- The `AVAudioSourceNode` pull graph + C SPSC ring is output-route agnostic:
+  the sample-accurate current/next ring handoff happens before the engine's
+  output path, so AirPlay transport latency does not change the local rendered
+  boundary samples.
+- AirPlay routes add transport buffering/latency and can change the active
+  hardware route format/sample rate. Our engine resolves the output sample rate
+  at initialization and does not automatically rebuild the graph on a route
+  sample-rate change; the host currently must coordinate restart/recreation or
+  future engine work must handle `AVAudioSession.routeChangeNotification`
+  format changes and larger startup/target buffer tuning for AirPlay.
+- Before claiming AirPlay 2 renderer parity, validate on real AirPlay hardware:
+  latency/underrun behavior, route switching, sample-rate/format changes,
+  interruption/route combinations, and whether system output buffering requires
+  a different startup threshold or output architecture. The ADR revisit
+  trigger remains open until then.

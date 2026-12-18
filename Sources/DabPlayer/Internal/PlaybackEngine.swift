@@ -257,7 +257,13 @@ final class PlaybackEngine: @unchecked Sendable {
     func setRate(_ value: Float) {
         let clamped = min(max(value.isFinite ? value : 1.0, 0.25), 4.0)
         guard clamped != rateStorage else { return }
+        let previous = rateStorage
         rateStorage = clamped
+        if sourceNode != nil, previous != 1.0, clamped != 1.0, timePitchConnected {
+            // Non-structural rate change: update the time-pitch unit in place.
+            timePitch.rate = clamped
+            return
+        }
         rewireGraphPreservingState()
     }
 
@@ -267,6 +273,11 @@ final class PlaybackEngine: @unchecked Sendable {
         let clamped = Array(bands.prefix(PlayerEffectLimits.maxEqualizerBands))
         guard clamped != equalizerBands else { return }
         equalizerBands = clamped
+        if sourceNode != nil, equalizerConnected, !clamped.isEmpty {
+            // Non-structural EQ change: update the existing bands in place.
+            applyEqualizerBands()
+            return
+        }
         rewireGraphPreservingState()
     }
 

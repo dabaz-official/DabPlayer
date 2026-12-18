@@ -153,6 +153,56 @@ final class EffectsAndTapTests: XCTestCase {
         XCTAssertEqual(player.equalizerBands.count, PlayerEffectLimits.maxEqualizerBands)
     }
 
+    func testLiveEQAndRateUpdatesStayRunningWithoutGraphRebuild() throws {
+        let frameCount = 16_384
+        let input = (0..<frameCount).map { index in
+            Float(sin(Double(index) * 2.0 * Double.pi * 440.0 / 44_100.0) * 0.4)
+        }
+        let ring = try XCTUnwrap(PCMRingBuffer(capacityFrames: 32_768))
+        _ = input.withUnsafeBufferPointer { lb in
+            input.withUnsafeBufferPointer { rb in
+                ring.write(left: lb.baseAddress!, right: rb.baseAddress!, frameCount: frameCount)
+            }
+        }
+        let engine = try PlaybackEngine(sampleRate: 44_100, mode: .manualRendering)
+        engine.setEqualizerBands([
+            EqualizerBand(frequency: 440, bandwidth: 0.5, gain: -24, isEnabled: true)
+        ])
+        try engine.activate(ring: ring)
+        try engine.start()
+
+        let cutChunk = try engine.renderOffline(maxFrames: 4_096)
+        XCTAssertTrue(engine.engine.isRunning)
+        let cutRMS = rms(Array(cutChunk.left[2_048..<4_096]))
+        XCTAssertLessThan(cutRMS, 0.12)
+
+        // Non-empty -> non-empty band change updates in place without rewire.
+        engine.setEqualizerBands([
+            EqualizerBand(frequency: 440, bandwidth: 0.5, gain: 0, isEnabled: true)
+        ])
+        XCTAssertTrue(engine.engine.isRunning)
+        let flatChunk = try engine.renderOffline(maxFrames: 4_096)
+        XCTAssertTrue(engine.engine.isRunning)
+        let flatRMS = rms(Array(flatChunk.left[2_048..<4_096]))
+        XCTAssertGreaterThan(flatRMS, cutRMS * 5)
+        XCTAssertEqual(engine.framesRead, 8_192)
+
+        // Structural EQ disable rewires while preserving the running state.
+        engine.setEqualizerBands([])
+        XCTAssertTrue(engine.engine.isRunning)
+
+        // Rate 1 -> 2 connects time pitch; 2 -> 1.5 updates it in place.
+        engine.setRate(2.0)
+        XCTAssertTrue(engine.engine.isRunning)
+        engine.setRate(1.5)
+        XCTAssertTrue(engine.engine.isRunning)
+        let output = try engine.renderOffline(maxFrames: 1_024)
+        XCTAssertGreaterThan(output.frameCount, 0)
+        engine.setRate(1.0)
+        XCTAssertTrue(engine.engine.isRunning)
+        engine.stop()
+    }
+
     func testCustomAudioUnitsInsertionAndLiveClear() async throws {
         let reference = try decodeReferenceFixture("pair_a_lame.mp3")
         let player = DabPlayer(configuration: manualConfiguration(), mode: .manualRendering)

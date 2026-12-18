@@ -2,7 +2,8 @@
 
 > **Status:** Phase 3 implementation draft. The single-entry core, preloaded
 > gapless linear queue transitions, bounded byte-range MP3 seek, built-in
-> parametric equalizer, and mixed-output audio tap are implemented; device-level
+> parametric equalizer, custom effect units, mixed-output audio tap, and iOS
+> interruption/route-change coordinator are implemented; device-level
 > real-time validation and the remaining questions below are follow-ups. Exact
 > Swift spelling and defaults may change.
 
@@ -279,8 +280,56 @@ public var audioTap: AudioFrameTap?        // mixed stereo output; nil removes
 - The audio tap is installed post-EQ on the main mixer. The callback runs on
   the audio tap queue with pointers valid only for the callback duration;
   handlers must keep work short and non-blocking.
-- Smooth live EQ/parameter updates, custom-node per-node bypass/automation, and
-  interruption/route-change helpers remain follow-ups.
+- Non-structural EQ band changes and non-1.0 rate changes update in place;
+  structural graph changes (EQ on/off, crossing rate 1.0, custom-unit
+  replacement) rewire with a brief interruption. Custom-node per-node
+  bypass/automation and host-node format adapters remain follow-ups.
+
+## System integration helper (iOS)
+
+```swift
+#if os(iOS)
+@MainActor
+public final class DabAudioSessionCoordinator {
+    public enum InterruptionPhase: Sendable, Equatable {
+        case began
+        case ended(shouldResume: Bool)
+    }
+    public enum RouteChangeKind: Sendable, Equatable {
+        case newDeviceAvailable
+        case oldDeviceUnavailable
+        case categoryChange
+        case routeConfigurationChange
+        case override
+        case unknown
+    }
+
+    public let player: DabPlayer
+    public var autoPauseOnInterruption: Bool          // default true
+    public var autoResumeAfterInterruption: Bool      // default false
+    public var pauseOnOldDeviceUnavailable: Bool      // default false
+    public var onInterruption: ((InterruptionPhase) -> Void)?
+    public var onRouteChange: ((RouteChangeKind) -> Void)?
+
+    public init(player: DabPlayer, autoPauseOnInterruption: Bool = true,
+                autoResumeAfterInterruption: Bool = false,
+                pauseOnOldDeviceUnavailable: Bool = false)
+    public func startObserving()
+    public func stopObserving()
+}
+#endif
+```
+
+- The coordinator observes the shared `AVAudioSession` interruption and route
+  change notifications only. The host still owns category/mode/policy, route
+  picker UI, and Now Playing integration.
+- Auto-pause resumes only active playback; auto-resume requires both the system
+  `shouldResume` option and prior activity. The host can instead handle
+  transitions in `onInterruption`/`onRouteChange` callbacks.
+- Available on iOS only. No macOS route-change helper is currently provided.
+  AirPlay 2 renderer behavior remains architecture-level evaluation pending
+  hardware validation; route sample-rate changes are reported but not
+  automatically rebuilt by the engine.
 
 ## Host responsibilities
 
