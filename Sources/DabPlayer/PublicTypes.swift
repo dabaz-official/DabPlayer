@@ -75,6 +75,73 @@ public enum PlayerState: Sendable, Equatable {
     case failed(entryID: String?, error: PlayerError)
 }
 
+enum PlayerEffectLimits {
+    static let maxEqualizerBands = 16
+}
+
+/// One parametric equalizer band applied to the player's mixed stereo output.
+///
+/// Values are clamped to the supported ranges: frequency `20...20_000` Hz,
+/// bandwidth `0.05...5.0` octaves, and gain `-24...24` dB.
+public struct EqualizerBand: Sendable, Equatable {
+    /// Center frequency in Hz, clamped to `20...20_000`.
+    public var frequency: Float {
+        didSet { frequency = Self.clampFrequency(frequency) }
+    }
+
+    /// Bandwidth in octaves, clamped to `0.05...5.0`.
+    public var bandwidth: Float {
+        didSet { bandwidth = Self.clampBandwidth(bandwidth) }
+    }
+
+    /// Gain in decibels, clamped to `-24...24`.
+    public var gain: Float {
+        didSet { gain = Self.clampGain(gain) }
+    }
+
+    /// Whether this band is active. Disabled bands are bypassed.
+    public var isEnabled: Bool
+
+    public init(
+        frequency: Float = 1_000,
+        bandwidth: Float = 1.0,
+        gain: Float = 0,
+        isEnabled: Bool = true
+    ) {
+        self.frequency = Self.clampFrequency(frequency)
+        self.bandwidth = Self.clampBandwidth(bandwidth)
+        self.gain = Self.clampGain(gain)
+        self.isEnabled = isEnabled
+    }
+
+    private static func clampFrequency(_ value: Float) -> Float {
+        guard value.isFinite else { return 1_000 }
+        return min(max(value, 20), 20_000)
+    }
+
+    private static func clampBandwidth(_ value: Float) -> Float {
+        guard value.isFinite else { return 1.0 }
+        return min(max(value, 0.05), 5.0)
+    }
+
+    private static func clampGain(_ value: Float) -> Float {
+        guard value.isFinite else { return 0 }
+        return min(max(value, -24), 24)
+    }
+}
+
+/// Callback receiving mixed stereo Float32 PCM from the player output.
+///
+/// Invoked on the audio tap queue for each rendered buffer. The pointers are
+/// valid only for the duration of the call; copy samples if they must be kept.
+/// Keep the callback lightweight and do not block or perform long allocations.
+public typealias AudioFrameTap = @Sendable (
+    _ left: UnsafePointer<Float>,
+    _ right: UnsafePointer<Float>,
+    _ frameCount: Int,
+    _ sampleRate: Double
+) -> Void
+
 /// Snapshot of playback timing.
 public struct PlayerProgress: Sendable, Equatable {
     /// Current playback position in seconds on the active entry's timeline.

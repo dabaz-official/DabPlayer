@@ -5,15 +5,17 @@ the path from a remote or local audio resource to decoded PCM and speaker
 output; catalog, metadata, queue policy, persistence, and UI stay in the host
 app.
 
-> **Status:** Phase 2 in progress. The production package at the repository
+> **Status:** Phase 3 in progress. The production package at the repository
 > root implements the single-entry core — local/remote MP3 and AAC/M4A
 > decoding, bounded Range streaming, buffering, pause/resume, seek,
 > volume/rate, ordered state/progress events, resolver/retry/cancellation —
-> and preloaded gapless queue transitions with atomic ring handoff, loop
-> modes, non-interrupting queue edits, and a bounded byte-range seek planner
-> for LAME CBR MP3. Device-level real-time validation and the remaining limits
-> in `docs/phase-1-notes.md` and `docs/phase-2-notes.md` are follow-up work.
-> The throwaway Phase 0 spike remains under `Spike/`.
+> preloaded gapless queue transitions with atomic ring handoff, loop modes,
+> non-interrupting queue edits, a bounded byte-range seek planner for LAME CBR
+> MP3, and the first Phase 3 effects slice: parametric equalizer bands and a
+> mixed-output audio frame tap. Device-level real-time validation and the
+> remaining limits in `docs/phase-1-notes.md`, `docs/phase-2-notes.md`, and
+> `docs/phase-3-notes.md` are follow-up work. The throwaway Phase 0 spike
+> remains under `Spike/`.
 
 ## Scope
 
@@ -76,6 +78,8 @@ network buffer -> demuxer -> decoder -> PCM ring buffer -> Deck
   notes, evidence, limits, and follow-ups
 - [`docs/phase-2-notes.md`](docs/phase-2-notes.md) — Phase 2 preloaded gapless
   queue implementation notes and limits
+- [`docs/phase-3-notes.md`](docs/phase-3-notes.md) — Phase 3 effects and audio
+  tap implementation notes and limits
 - [`docs/adr/0001-foundation.md`](docs/adr/0001-foundation.md) — architecture
   decision: standalone native streaming core with host-owned product state
 - [`docs/design-review-risks.md`](docs/design-review-risks.md) — risks and

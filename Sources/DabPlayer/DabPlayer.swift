@@ -77,6 +77,26 @@ public final class DabPlayer {
         }
     }
 
+    /// Parametric equalizer bands applied to the mixed output. At most 16 bands
+    /// are retained; an empty array disables EQ and restores the direct path.
+    public var equalizerBands: [EqualizerBand] {
+        get { equalizerBandsStorage }
+        set {
+            let clamped = Array(newValue.prefix(PlayerEffectLimits.maxEqualizerBands))
+            equalizerBandsStorage = clamped
+            engine?.setEqualizerBands(clamped)
+        }
+    }
+
+    /// Optional mixed-output PCM frame tap for hosts (for example a
+    /// visualizer). The callback runs on the audio tap queue with pointers
+    /// valid only for its duration; keep it fast and non-blocking.
+    public var audioTap: AudioFrameTap? {
+        didSet {
+            engine?.setAudioTap(audioTap)
+        }
+    }
+
     /// Internal test observation: true when the current entry is fully
     /// decoded and a ready next ring is staged behind it in manual rendering.
     internal var hasReadyPreloadedNext: Bool {
@@ -107,6 +127,7 @@ public final class DabPlayer {
     private var queueEntries: [AudioEntry] = []
     private var queueIndex: Int = 0
 
+    private var equalizerBandsStorage: [EqualizerBand] = []
     private var progressTask: Task<Void, Never>?
     private var nextTokenGenerator: UInt64 = 0
     private var managed: [UInt64: ManagedRingState] = [:]

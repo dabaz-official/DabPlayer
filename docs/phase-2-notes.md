@@ -70,8 +70,10 @@ for the remote seek.
 
 ## Verification
 
-New and existing production tests (22 total) pass on macOS; ThreadSanitizer
-ring test passes; generic iOS Simulator build succeeds:
+The Phase 2 gapless suite added these cases to the production tests (22 tests
+at that step; the current suite also includes later MP3 seek and Phase 3 effect
+tests). They pass on macOS; ThreadSanitizer ring test passes; generic iOS
+Simulator build succeeds:
 
 - `testGaplessJoinAcrossQueueEntriesIsSampleAccurate` renders five 4,096-frame
   chunks of entry A, then one 4,096-frame chunk crossing the 22,050-frame

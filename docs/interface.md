@@ -1,7 +1,8 @@
 # DabPlayer Interface Draft
 
-> **Status:** Phase 2 implementation draft. The single-entry core and
-> preloaded gapless linear queue transitions are implemented; device-level
+> **Status:** Phase 3 implementation draft. The single-entry core, preloaded
+> gapless linear queue transitions, bounded byte-range MP3 seek, built-in
+> parametric equalizer, and mixed-output audio tap are implemented; device-level
 > real-time validation and the remaining questions below are follow-ups. Exact
 > Swift spelling and defaults may change.
 
@@ -243,6 +244,37 @@ public struct PlayerError: Error, Sendable, Equatable {
 Errors are structured, never `NSError` in the public API. Recoverable retry
 attempts stay internal; only terminal failures become `.failed`.
 
+## Effects and audio tap (Phase 3)
+
+```swift
+public struct EqualizerBand: Sendable, Equatable {
+    public var frequency: Float  // clamped 20...20_000 Hz
+    public var bandwidth: Float  // clamped 0.05...5.0 octaves
+    public var gain: Float       // clamped -24...24 dB
+    public var isEnabled: Bool
+}
+
+public typealias AudioFrameTap = @Sendable (
+    _ left: UnsafePointer<Float>,
+    _ right: UnsafePointer<Float>,
+    _ frameCount: Int,
+    _ sampleRate: Double
+) -> Void
+
+// On DabPlayer:
+public var equalizerBands: [EqualizerBand] // max 16; empty = direct path
+public var audioTap: AudioFrameTap?        // mixed stereo output; nil removes
+```
+
+- EQ bands are applied to the mixed stereo output through an internal
+  `AVAudioUnitEQ`; an empty array disables EQ and restores the direct output
+  path. Changing bands while playing rewires the graph (brief interruption).
+- The audio tap is installed post-EQ on the main mixer. The callback runs on
+  the audio tap queue with pointers valid only for the callback duration;
+  handlers must keep work short and non-blocking.
+- Custom host `AVAudioNode` insertion, smooth live EQ updates, and
+  interruption/route-change helpers remain follow-ups.
+
 ## Host responsibilities
 
 - **Audio session and interruptions (iOS):** configure category/mode/policy,
@@ -254,8 +286,9 @@ attempts stay internal; only terminal failures become `.failed`.
   audio URLs; library events contain entry ids, not host song objects.
 - **Queue policy:** Source queue, manual Queue, Continue Playing, History, and
   persistence remain in the host.
-- **Effects:** EQ/custom nodes and frame taps are deferred to Phase 3. The
-  internal graph must leave insertion points above the mixer.
+- **Effects:** Phase 3 provides built-in parametric EQ bands and a mixed-output
+  frame tap; custom host nodes and smooth live parameter updates remain
+  follow-ups. The internal graph leaves insertion points above the mixer.
 
 ## Phase 0 outcomes and remaining questions
 

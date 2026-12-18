@@ -44,8 +44,14 @@ final class PlaybackEngine: @unchecked Sendable {
     private var sourceNode: AVAudioSourceNode?
     let router: PCMRingRouter
     private let timePitch = AVAudioUnitTimePitch()
+    private let equalizer = AVAudioUnitEQ(numberOfBands: PlayerEffectLimits.maxEqualizerBands)
     private var timePitchAttached = false
     private var timePitchConnected = false
+    private var equalizerAttached = false
+    private var equalizerConnected = false
+    private var equalizerBands: [EqualizerBand] = []
+    private var audioTapHandler: AudioFrameTap?
+    private var audioTapInstalled = false
     private var manualModeEnabled = false
     private var rateStorage: Float = 1.0
     private var volumeStorage: Float = 1.0
@@ -81,14 +87,10 @@ final class PlaybackEngine: @unchecked Sendable {
 
     func activate(ring: PCMRingBuffer) throws {
         engine.stop()
+        disconnectGraphConnections()
         if let oldNode = sourceNode {
-            engine.disconnectNodeOutput(oldNode)
             engine.detach(oldNode)
             sourceNode = nil
-        }
-        if timePitchConnected {
-            engine.disconnectNodeOutput(timePitch)
-            timePitchConnected = false
         }
         if volumeStorage != 1.0 {
             engine.mainMixerNode.outputVolume = volumeStorage
@@ -122,19 +124,8 @@ final class PlaybackEngine: @unchecked Sendable {
         }
 
         engine.attach(node)
-        if rateStorage != 1.0 {
-            if !timePitchAttached {
-                engine.attach(timePitch)
-                timePitchAttached = true
-            }
-            timePitch.rate = rateStorage
-            engine.connect(node, to: timePitch, format: format)
-            engine.connect(timePitch, to: engine.mainMixerNode, format: format)
-            timePitchConnected = true
-        } else {
-            engine.connect(node, to: engine.mainMixerNode, format: format)
-        }
         sourceNode = node
+        configureGraphConnections()
 
         if isManualRendering, !manualModeEnabled {
             try engine.enableManualRenderingMode(
@@ -146,6 +137,81 @@ final class PlaybackEngine: @unchecked Sendable {
         }
         engine.mainMixerNode.outputVolume = volumeStorage
         engine.prepare()
+        if audioTapHandler != nil {
+            installTapIfNeeded()
+        }
+    }
+
+    private func disconnectGraphConnections() {
+        if let sourceNode {
+            engine.disconnectNodeOutput(sourceNode)
+        }
+        if timePitchConnected {
+            engine.disconnectNodeOutput(timePitch)
+            timePitchConnected = false
+        }
+        if equalizerConnected {
+            engine.disconnectNodeOutput(equalizer)
+            equalizerConnected = false
+        }
+    }
+
+    private func configureGraphConnections() {
+        guard let sourceNode else { return }
+        var previous: AVAudioNode = sourceNode
+        if rateStorage != 1.0 {
+            if !timePitchAttached {
+                engine.attach(timePitch)
+                timePitchAttached = true
+            }
+            timePitch.rate = rateStorage
+            engine.connect(sourceNode, to: timePitch, format: format)
+            previous = timePitch
+            timePitchConnected = true
+        }
+        if !equalizerBands.isEmpty {
+            if !equalizerAttached {
+                engine.attach(equalizer)
+                equalizerAttached = true
+            }
+            applyEqualizerBands()
+            engine.connect(previous, to: equalizer, format: format)
+            previous = equalizer
+            equalizerConnected = true
+        }
+        engine.connect(previous, to: engine.mainMixerNode, format: format)
+    }
+
+    private func applyEqualizerBands() {
+        let bands = equalizer.bands
+        for index in 0..<bands.count {
+            let band = bands[index]
+            if index < equalizerBands.count {
+                let configuration = equalizerBands[index]
+                band.filterType = .parametric
+                band.frequency = configuration.frequency
+                band.bandwidth = configuration.bandwidth
+                band.gain = configuration.gain
+                band.bypass = !configuration.isEnabled
+            } else {
+                band.bypass = true
+            }
+        }
+    }
+
+    private func rewireGraphPreservingState() {
+        guard sourceNode != nil else { return }
+        let wasRunning = engine.isRunning
+        if wasRunning {
+            engine.stop()
+        }
+        disconnectGraphConnections()
+        configureGraphConnections()
+        engine.mainMixerNode.outputVolume = volumeStorage
+        engine.prepare()
+        if wasRunning {
+            try? engine.start()
+        }
     }
 
     func start() throws {
@@ -175,33 +241,57 @@ final class PlaybackEngine: @unchecked Sendable {
 
     func setRate(_ value: Float) {
         let clamped = min(max(value.isFinite ? value : 1.0, 0.25), 4.0)
+        guard clamped != rateStorage else { return }
         rateStorage = clamped
-        guard let sourceNode else { return }
-        let wasRunning = engine.isRunning
-        if wasRunning {
-            engine.stop()
-        }
-        engine.disconnectNodeOutput(sourceNode)
-        if timePitchConnected {
-            engine.disconnectNodeOutput(timePitch)
-            timePitchConnected = false
-        }
-        if clamped == 1.0 {
-            engine.connect(sourceNode, to: engine.mainMixerNode, format: format)
+        rewireGraphPreservingState()
+    }
+
+    /// Sets parametric equalizer bands; an empty array disables the EQ node
+    /// and restores the direct signal path.
+    func setEqualizerBands(_ bands: [EqualizerBand]) {
+        let clamped = Array(bands.prefix(PlayerEffectLimits.maxEqualizerBands))
+        guard clamped != equalizerBands else { return }
+        equalizerBands = clamped
+        rewireGraphPreservingState()
+    }
+
+    /// Installs or removes the mixed-output frame tap. The handler is called on
+    /// the tap queue with pointers valid only for the callback duration.
+    func setAudioTap(_ handler: AudioFrameTap?) {
+        audioTapHandler = handler
+        guard sourceNode != nil else { return }
+        if handler == nil {
+            removeTapIfInstalled()
         } else {
-            if !timePitchAttached {
-                engine.attach(timePitch)
-                timePitchAttached = true
+            if audioTapInstalled {
+                removeTapIfInstalled()
             }
-            timePitch.rate = clamped
-            engine.connect(sourceNode, to: timePitch, format: format)
-            engine.connect(timePitch, to: engine.mainMixerNode, format: format)
-            timePitchConnected = true
+            installTapIfNeeded()
         }
-        engine.prepare()
-        if wasRunning {
-            try? engine.start()
+    }
+
+    private func installTapIfNeeded() {
+        guard !audioTapInstalled, let handler = audioTapHandler else { return }
+        let tapSampleRate = format.sampleRate
+        engine.mainMixerNode.installTap(
+            onBus: 0,
+            bufferSize: 2_048,
+            format: format
+        ) { buffer, _ in
+            guard let channels = buffer.floatChannelData else { return }
+            let frameCount = Int(buffer.frameLength)
+            guard frameCount > 0 else { return }
+            let left = UnsafePointer(channels[0])
+            let right = UnsafePointer(channels[1])
+            handler(left, right, frameCount, tapSampleRate)
         }
+        audioTapInstalled = true
+    }
+
+    private func removeTapIfInstalled() {
+        guard audioTapInstalled else { return }
+        engine.mainMixerNode.removeTap(onBus: 0)
+        audioTapInstalled = false
     }
 
     /// Sets the preloaded next ring for gapless handoff; nil clears it.
