@@ -419,6 +419,228 @@ final class DabPlayerTests: XCTestCase {
         XCTAssertEqual(slowRecorder.reasons.count, 1)
     }
 
+    func testGaplessJoinAcrossQueueEntriesIsSampleAccurate() async throws {
+        let expectedA = try decodeReferenceFixture("pair_a_lame.mp3")
+        let expectedB = try decodeReferenceFixture("pair_b_lame.mp3")
+        let player = DabPlayer(configuration: manualConfiguration(), mode: .manualRendering)
+        let recorder = EventRecorder()
+        player.delegate = recorder
+        let engine = try XCTUnwrap(player.engine)
+        let entryA = AudioEntry(id: "a", source: .file(url: TestFixtures.url("pair_a_lame.mp3")))
+        let entryB = AudioEntry(id: "b", source: .file(url: TestFixtures.url("pair_b_lame.mp3")))
+        player.setQueue([entryA, entryB], startingAt: 0)
+
+        let playingA = await waitUntil {
+            if case .playing(let id) = player.state { return id == "a" }
+            return false
+        }
+        XCTAssertTrue(playingA)
+        let preloaded = await waitUntil(timeout: 5.0) { player.hasReadyPreloadedNext }
+        XCTAssertTrue(preloaded)
+        XCTAssertEqual(player.preloadedNextEntryID, "b")
+        XCTAssertEqual(player.currentEntry?.id, "a")
+        XCTAssertEqual(engine.framesRead, 0)
+
+        // Render 20,480 frames from A, then a 4,096-frame chunk that crosses
+        // the 22,050-frame boundary. The render callback must hand off to B
+        // inside that callback with no silence, dropped, or duplicated frames.
+        let firstPartChunk = 4_096
+        var renderedLeft: [Float] = []
+        var renderedRight: [Float] = []
+        for _ in 0..<5 {
+            let chunk = try engine.renderOffline(maxFrames: firstPartChunk)
+            XCTAssertEqual(chunk.frameCount, firstPartChunk)
+            renderedLeft.append(contentsOf: chunk.left)
+            renderedRight.append(contentsOf: chunk.right)
+        }
+        XCTAssertEqual(renderedLeft, Array(expectedA.left[0..<20_480]))
+        XCTAssertEqual(renderedRight, Array(expectedA.right[0..<20_480]))
+
+        let crossing = try engine.renderOffline(maxFrames: 4_096)
+        XCTAssertEqual(crossing.frameCount, 4_096)
+        let expectedCrossingLeft = Array(expectedA.left[20_480..<22_050])
+            + Array(expectedB.left[0..<2_526])
+        let expectedCrossingRight = Array(expectedA.right[20_480..<22_050])
+            + Array(expectedB.right[0..<2_526])
+        XCTAssertEqual(crossing.left, expectedCrossingLeft)
+        XCTAssertEqual(crossing.right, expectedCrossingRight)
+        renderedLeft.append(contentsOf: crossing.left)
+        renderedRight.append(contentsOf: crossing.right)
+
+        let switchedToB = await waitUntil(timeout: 5.0) {
+            if case .playing(let id) = player.state { return id == "b" }
+            return false
+        }
+        XCTAssertTrue(switchedToB)
+        XCTAssertEqual(player.currentEntry?.id, "b")
+        XCTAssertEqual(player.duration, 0.5, accuracy: 0.02)
+        XCTAssertEqual(player.currentTime, Double(2_526) / 44_100, accuracy: 0.01)
+        XCTAssertEqual(recorder.entryChangeIDs, ["a", "b"])
+        XCTAssertTrue(recorder.progressEvents.contains { abs($0.currentTime - 0.5) < 0.02 })
+
+        let remainingB = expectedB.frameCount - 2_526
+        let rest = try render(player, totalFrames: remainingB)
+        XCTAssertEqual(rest.left, Array(expectedB.left[2_526..<expectedB.frameCount]))
+        XCTAssertEqual(rest.right, Array(expectedB.right[2_526..<expectedB.frameCount]))
+
+        let stopped = await waitUntil(timeout: 5.0) { player.state == .stopped }
+        XCTAssertTrue(stopped)
+        XCTAssertEqual(recorder.entryChangeIDs, ["a", "b", nil])
+        XCTAssertEqual(recorder.queueEndedCount, 1)
+        XCTAssertTrue(recorder.failures.isEmpty)
+    }
+
+    func testLoopModeOneAndAllRepeatGaplessly() async throws {
+        let expected = try decodeReferenceFixture("pair_a_lame.mp3")
+        let player = DabPlayer(configuration: manualConfiguration(), mode: .manualRendering)
+        let recorder = EventRecorder()
+        player.delegate = recorder
+        let engine = try XCTUnwrap(player.engine)
+        let entry = AudioEntry(id: "one", source: .file(url: TestFixtures.url("pair_a_lame.mp3")))
+        player.loopMode = .one
+        player.play(entry)
+
+        let playing = await waitUntil {
+            if case .playing(let id) = player.state { return id == "one" }
+            return false
+        }
+        XCTAssertTrue(playing)
+        var ready = await waitUntil(timeout: 5.0) { player.hasReadyPreloadedNext }
+        XCTAssertTrue(ready)
+        for index in 0..<5 {
+            let start = index * 4_096
+            let chunk = try engine.renderOffline(maxFrames: 4_096)
+            XCTAssertEqual(chunk.left, Array(expected.left[start..<(start + 4_096)]))
+            XCTAssertEqual(chunk.right, Array(expected.right[start..<(start + 4_096)]))
+        }
+        let crossing = try engine.renderOffline(maxFrames: 4_096)
+        let expectedCrossingLeft = Array(expected.left[20_480..<22_050])
+            + Array(expected.left[0..<2_526])
+        XCTAssertEqual(crossing.left, expectedCrossingLeft)
+        XCTAssertEqual(crossing.right, Array(expected.right[20_480..<22_050]) + Array(expected.right[0..<2_526]))
+
+        let repeated = await waitUntil(timeout: 5.0) {
+            recorder.entryChangeIDs.count >= 2
+        }
+        XCTAssertTrue(repeated)
+        XCTAssertEqual(recorder.entryChangeIDs, ["one", "one"])
+        XCTAssertEqual(recorder.queueEndedCount, 0)
+        ready = await waitUntil(timeout: 5.0) { player.hasReadyPreloadedNext }
+        XCTAssertTrue(ready)
+        player.stop(clearQueue: true)
+        XCTAssertEqual(player.state, .stopped)
+
+        // loopMode == .all wraps a two-entry queue back to the first entry.
+        let allPlayer = DabPlayer(configuration: manualConfiguration(), mode: .manualRendering)
+        let allRecorder = EventRecorder()
+        allPlayer.delegate = allRecorder
+        let allEngine = try XCTUnwrap(allPlayer.engine)
+        let entryA = AudioEntry(id: "a", source: .file(url: TestFixtures.url("pair_a_lame.mp3")))
+        let entryB = AudioEntry(id: "b", source: .file(url: TestFixtures.url("pair_b_lame.mp3")))
+        allPlayer.loopMode = .all
+        allPlayer.setQueue([entryA, entryB], startingAt: 0)
+        ready = await waitUntil(timeout: 5.0) {
+            if case .playing(let id) = allPlayer.state { return id == "a" }
+            return false
+        }
+        XCTAssertTrue(ready)
+        ready = await waitUntil(timeout: 5.0) { allPlayer.hasReadyPreloadedNext }
+        XCTAssertTrue(ready)
+        let expectedA = expected
+        let expectedB = try decodeReferenceFixture("pair_b_lame.mp3")
+        // Consume A and cross into B.
+        var consumed = 0
+        while consumed < expectedA.frameCount {
+            let count = min(4_096, expectedA.frameCount - consumed)
+            let chunk = try allEngine.renderOffline(maxFrames: count)
+            let expectedSliceLeft = Array(expectedA.left[consumed..<(consumed + chunk.frameCount)])
+            XCTAssertEqual(chunk.left, expectedSliceLeft)
+            consumed += chunk.frameCount
+        }
+        // Crossing Wrapping happens on the next rendered chunk from B; render B
+        // fully and then cross into wrapped A.
+        ready = await waitUntil(timeout: 5.0) {
+            if case .playing(let id) = allPlayer.state { return id == "b" }
+            return false
+        }
+        XCTAssertTrue(ready)
+        ready = await waitUntil(timeout: 5.0) { allPlayer.hasReadyPreloadedNext }
+        XCTAssertTrue(ready)
+        var consumedB = 0
+        while consumedB < expectedB.frameCount {
+            let count = min(4_096, expectedB.frameCount - consumedB)
+            let chunk = try allEngine.renderOffline(maxFrames: count)
+            let expectedSliceLeft = Array(expectedB.left[consumedB..<(consumedB + chunk.frameCount)])
+            XCTAssertEqual(chunk.left, expectedSliceLeft)
+            consumedB += chunk.frameCount
+        }
+        let wrapped = await waitUntil(timeout: 5.0) {
+            if case .playing(let id) = allPlayer.state { return id == "a" }
+            return false
+        }
+        XCTAssertTrue(wrapped)
+        XCTAssertEqual(allRecorder.entryChangeIDs, ["a", "b", "a"])
+        allPlayer.stop(clearQueue: true)
+        XCTAssertEqual(allPlayer.state, .stopped)
+    }
+
+    func testAppendAndReplaceUpcomingUpdatePreloadWithoutInterruptingCurrent() async throws {
+        let expectedA = try decodeReferenceFixture("pair_a_lame.mp3")
+        let expectedC = try decodeReferenceFixture("pair_a.m4a")
+        let player = DabPlayer(configuration: manualConfiguration(), mode: .manualRendering)
+        let recorder = EventRecorder()
+        player.delegate = recorder
+        let engine = try XCTUnwrap(player.engine)
+        let entryA = AudioEntry(id: "a", source: .file(url: TestFixtures.url("pair_a_lame.mp3")))
+        let entryB = AudioEntry(id: "b", source: .file(url: TestFixtures.url("pair_b_lame.mp3")))
+        let entryC = AudioEntry(id: "c", source: .file(url: TestFixtures.url("pair_a.m4a")))
+
+        player.play(entryA)
+        var playing = await waitUntil {
+            if case .playing(let id) = player.state { return id == "a" }
+            return false
+        }
+        XCTAssertTrue(playing)
+        XCTAssertNil(player.preloadedNextEntryID)
+
+        player.appendToQueue([entryB])
+        var ready = await waitUntil(timeout: 5.0) {
+            player.preloadedNextEntryID == "b" && player.hasReadyPreloadedNext
+        }
+        XCTAssertTrue(ready)
+        XCTAssertEqual(player.currentEntry?.id, "a")
+        XCTAssertEqual(player.state, .playing(entryID: "a"))
+        _ = try render(player, totalFrames: 1_024)
+
+        player.replaceUpcoming([entryC])
+        XCTAssertEqual(player.currentEntry?.id, "a")
+        XCTAssertEqual(player.state, .playing(entryID: "a"))
+        ready = await waitUntil(timeout: 5.0) {
+            player.preloadedNextEntryID == "c" && player.hasReadyPreloadedNext
+        }
+        XCTAssertTrue(ready)
+        XCTAssertFalse(recorder.entryChangeIDs.contains("b"))
+
+        let restA = try render(player, totalFrames: expectedA.frameCount - 1_024)
+        XCTAssertEqual(restA.left, Array(expectedA.left[1_024..<expectedA.frameCount]))
+        playing = await waitUntil(timeout: 5.0) {
+            if case .playing(let id) = player.state { return id == "c" }
+            return false
+        }
+        XCTAssertTrue(playing)
+        let bufferedC = await waitUntil(timeout: 5.0) {
+            engine.framesWritten >= UInt64(expectedC.frameCount)
+        }
+        XCTAssertTrue(bufferedC)
+        let renderedC = try render(player, totalFrames: expectedC.frameCount)
+        XCTAssertEqual(renderedC.left, expectedC.left)
+        let stopped = await waitUntil(timeout: 5.0) { player.state == .stopped }
+        XCTAssertTrue(stopped)
+        XCTAssertEqual(recorder.entryChangeIDs, ["a", "c", nil])
+        XCTAssertEqual(recorder.queueEndedCount, 1)
+        XCTAssertTrue(recorder.failures.isEmpty)
+    }
+
     func testVolumeAndRateClamp() {
         let player = DabPlayer(configuration: manualConfiguration(), mode: .manualRendering)
         XCTAssertEqual(player.volume, 1.0)

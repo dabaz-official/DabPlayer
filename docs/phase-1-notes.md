@@ -1,9 +1,14 @@
 # Phase 1 Implementation Notes
 
-- **Status:** Phase 1 core in progress
+- **Status:** Phase 1 core complete; queue gapless transitions superseded by
+  [Phase 2 notes](phase-2-notes.md)
 - **Date:** 2026-12-18
 - **Scope:** production package scaffold and single-entry streaming core with
   basic linear queue facade
+
+> Statements below about queue transitions restarting the decoder describe
+> Phase 1 only. Phase 2 adds preloaded second-ring joins and atomic render
+> handoff; see [`phase-2-notes.md`](phase-2-notes.md).
 
 ## What is implemented
 
@@ -74,7 +79,8 @@ xcodebuild -scheme DabPlayer \
 
 Current evidence:
 
-- 19 production tests pass: ring wrap/concurrency; engine bit-exact stereo
+- Phase 1 added 19 production tests (22 with Phase 2 gapless tests): ring
+  wrap/concurrency; engine bit-exact stereo
   manual rendering, underrun silence/resume, volume-zero silence and rate
   rewiring; local MP3/M4A decode counts/duration; remote local-HTTP decoding
   with bounded cache; decoder seek matches reference PCM; facade local/remote
@@ -89,8 +95,10 @@ Current evidence:
 
 ## Known limits and follow-ups
 
-- **Phase 2 gapless queue:** preload next entry into the ring and remove the
-  decoder restart boundary; `ResolveReason.prefetch` is currently unused.
+- **Phase 2 gapless queue:** superseded by
+  [`phase-2-notes.md`](phase-2-notes.md) (preloaded next ring + atomic render
+  handoff); `ResolveReason.prefetch` remains unused because preloading calls
+  the entry source/resolver directly.
 - **Device real-time validation:** live-device pacing, underrun behavior, and
   the render-callback allocation/retain audit from the Phase 0 findings are
   still pending.

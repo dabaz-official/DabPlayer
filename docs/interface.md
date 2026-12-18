@@ -1,9 +1,9 @@
 # DabPlayer Interface Draft
 
-> **Status:** Phase 1 implementation draft. The single-entry core and basic
-> linear queue are implemented; preloaded gapless queue transitions,
-> device-level real-time validation, and the remaining questions below are
-> follow-ups. Exact Swift spelling and defaults may change.
+> **Status:** Phase 2 implementation draft. The single-entry core and
+> preloaded gapless linear queue transitions are implemented; device-level
+> real-time validation and the remaining questions below are follow-ups. Exact
+> Swift spelling and defaults may change.
 
 ## Design rules
 
@@ -176,10 +176,17 @@ public protocol DabPlayerDelegate: AnyObject {
   `.paused` at the new position. Phase 0 measured that system callback MP3
   HTTP seek scans forward through compressed bytes rather than doing a direct
   byte-range jump (M4A uses its `moov` sample table for direct Range access).
-- **Phase 1 status:** single-entry trimming and decoding are frame-accurate
-  through AudioToolbox. Linear queue transitions currently restart the decoder
-  between entries and are not yet preloaded or sample-gap-free; Phase 2 owns
-  the preloaded ring join and gapless queue contract.
+- **Phase 2 status:** single-entry trimming/decoding and queue joins are
+  frame-accurate through AudioToolbox. The next entry is preloaded into a
+  second bounded ring and the render callback atomically switches from the
+  ended/drained current ring to the next ring within the same callback, with
+  no silence, dropped, or duplicated frames at the boundary. `loopMode == .one`
+  and `.all` preload their next target; `appendToQueue`/`replaceUpcoming`
+  restage the preload without interrupting the current entry. Boundary events
+  are reconciled on the main actor from the router's atomic current handle
+  (timer tick on device), so render-sample exactness is implemented while
+  device-timed event tolerance remains open. A terminal failure of a staged
+  next entry falls back to the normal loading path at the boundary.
 
 ## Configuration
 
@@ -283,16 +290,17 @@ Implemented in Phase 1 (from the Phase 0 proposals):
 - Final progress on seek settle is emitted when the post-seek decoder reaches
   its startup threshold; periodic progress ticks target roughly 8 Hz.
 
-Still open for Phase 1 / later phases:
+Still open for later phases:
 
 - Final startup/buffer defaults (currently 0.1 s / 1.0 s) and real-time
   underrun/seek policy on a live audio device.
-- Audible-boundary event timing: Phase 1 sets `currentEntry` and emits
-  `currentEntryChanged` when the engine starts after the startup buffer, not
-  from a render-clock boundary; device validation remains.
-- `assumeEncoderDelay` is reserved and not applied in Phase 1; `prefetch`
-  resolve reasons and `metadata` events are not emitted yet.
+- Audible-boundary event timing: the main actor reconciles the router's atomic
+  current handle on its progress tick; output frames are sample-exact at the
+  boundary, but event timestamp tolerance on a live device remains to validate.
+- `assumeEncoderDelay` is reserved and not applied yet; `prefetch` resolve
+  reasons (preloading currently uses the entry source/resolver directly) and
+  `metadata` events are not emitted yet.
 - Which format needs its own demux path (FLAC, Ogg Vorbis) and whether it stays
   in the core or an optional product.
-- `rate` now lives in the core facade (0.25...4.0, via `AVAudioUnitTimePitch`
-  when not 1.0); device/effects validation remains.
+- `rate` lives in the core facade (0.25...4.0, via `AVAudioUnitTimePitch` when
+  not 1.0); device/effects validation remains.

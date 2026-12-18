@@ -1,5 +1,25 @@
 import Foundation
 
+private struct ManagedRingState {
+    let token: UInt64
+    let entry: AudioEntry
+    let ring: PCMRingBuffer
+    var producerTask: Task<Void, Never>?
+    var isSeek: Bool
+    var seekBaseTime: TimeInterval
+    var seekStartFrame: Int64
+    var pendingPaused: Bool
+    var seekSettlePending: Bool
+    var duration: TimeInterval = 0
+    var isSeekable = false
+    var startupReady = false
+    var didStartEngine = false
+    var didEmitEntryChange = false
+    var producerFinished = false
+    var totalDecodedFrames: Int64 = 0
+    var plannedQueueIndex: Int?
+}
+
 /// Main-actor playback facade. All transport methods issue synchronous
 /// requests; asynchronous loading, decoding, and audio rendering report
 /// through `state`, properties, and ordered delegate events on the main actor.
@@ -38,7 +58,7 @@ public final class DabPlayer {
         }
     }
 
-    /// Playback rate, `1.0` at normal speed. Phase 1 clamps to `0.25...4.0`.
+    /// Playback rate, `1.0` at normal speed. Clamped to `0.25...4.0`.
     public var rate: Float {
         get { rateStorage }
         set {
@@ -49,25 +69,48 @@ public final class DabPlayer {
     }
 
     /// Linear queue repeat behavior.
-    public var loopMode: LoopMode = .off
+    public var loopMode: LoopMode = .off {
+        didSet {
+            guard oldValue != loopMode, currentToken != nil else { return }
+            reconcileAudibleEntrySwitch()
+            startPreloadIfNeeded()
+        }
+    }
 
-    private var generation: UInt64 = 0
-    private var producerTask: Task<Void, Never>?
-    private var activeEntry: AudioEntry?
-    private var activeRing: PCMRingBuffer?
-    private var activeBaseTime: TimeInterval = 0
-    private var activeStartFrame: Int64 = 0
-    private var didStartEngineForGeneration = false
-    private var didEmitEntryChangeForGeneration = false
-    private var pendingPausedForGeneration = false
-    private var seekSettlePendingForGeneration = false
-    private var producerFinished = false
-    private var totalDecodedFrames: Int64 = 0
-    private var completionHandled = false
+    /// Internal test observation: true when the current entry is fully
+    /// decoded and a ready next ring is staged behind it in manual rendering.
+    internal var hasReadyPreloadedNext: Bool {
+        guard let engine,
+              let currentTok = currentToken,
+              let current = managed[currentTok],
+              let nextTok = nextToken,
+              let next = managed[nextTok]
+        else {
+            return false
+        }
+        return current.producerFinished
+            && Int64(current.ring.framesRead) < current.totalDecodedFrames
+            && next.startupReady
+            && engine.routerCurrentHandle == current.ring.handle
+    }
+
+    /// Internal test observation: entry id of the staged preload, if any.
+    internal var preloadedNextEntryID: String? {
+        guard let token = nextToken else { return nil }
+        return managed[token]?.entry.id
+    }
 
     private var queueEntries: [AudioEntry] = []
     private var queueIndex: Int = 0
+
     private var progressTask: Task<Void, Never>?
+    private var nextTokenGenerator: UInt64 = 0
+    private var managed: [UInt64: ManagedRingState] = [:]
+    private var currentToken: UInt64?
+    private var nextToken: UInt64?
+    private var nextPlannedIndex: Int?
+    private var retiredRings: [PCMRingBuffer] = []
+    private var completionHandled = false
 
     /// Create a player with `configuration`. Must be called on the main actor.
     public convenience init(configuration: DabPlayerConfiguration = .init()) {
@@ -85,7 +128,9 @@ public final class DabPlayer {
     }
 
     deinit {
-        producerTask?.cancel()
+        for (_, state) in managed {
+            state.producerTask?.cancel()
+        }
         progressTask?.cancel()
         engine?.stop()
     }
@@ -121,26 +166,41 @@ public final class DabPlayer {
 
     /// Append entries after the current queue without interrupting playback.
     public func appendToQueue(_ entries: [AudioEntry]) {
+        reconcileAudibleEntrySwitch()
         queueEntries.append(contentsOf: entries)
+        if currentToken != nil {
+            startPreloadIfNeeded()
+        }
     }
 
     /// Replace entries after the current queue index without interrupting
     /// playback. When no queue exists yet, installs `entries` as the queue.
     public func replaceUpcoming(_ entries: [AudioEntry]) {
+        reconcileAudibleEntrySwitch()
         guard !queueEntries.isEmpty else {
             queueEntries = entries
             return
         }
         let insertionIndex = min(queueIndex + 1, queueEntries.count)
         queueEntries.replaceSubrange(insertionIndex..<queueEntries.count, with: entries)
+        if currentToken != nil {
+            startPreloadIfNeeded()
+        }
     }
 
     /// Pause the active entry. No-op unless playing or buffering.
     public func pause() {
+        reconcileAudibleEntrySwitch()
         switch state {
         case .playing(let entryID), .buffering(let entryID):
-            guard didStartEngineForGeneration else { return }
-            engine?.pause()
+            guard let engine,
+                  let token = currentToken,
+                  let managedState = managed[token],
+                  managedState.didStartEngine
+            else {
+                return
+            }
+            engine.pause()
             updatePlaybackPosition()
             emitProgress()
             setState(.paused(entryID: entryID))
@@ -151,6 +211,7 @@ public final class DabPlayer {
 
     /// Resume a paused entry.
     public func resume() {
+        reconcileAudibleEntrySwitch()
         guard case .paused(let entryID) = state else { return }
         guard let engine else {
             handleFailure(PlayerError(code: .audioOutput, message: "Audio engine is unavailable"))
@@ -166,17 +227,22 @@ public final class DabPlayer {
             ))
             return
         }
+        if let token = currentToken {
+            managed[token]?.pendingPaused = false
+        }
         state = .playing(entryID: entryID)
         emit(.stateChanged(state))
         ensureProgressTimer()
+        startPreloadIfNeeded()
     }
 
     /// Stop playback. When `clearQueue` is true the queue is also cleared.
     public func stop(clearQueue: Bool = true) {
+        reconcileAudibleEntrySwitch()
         let shouldEmitFinalProgress: Bool
         switch state {
         case .playing, .paused, .buffering, .loading:
-            shouldEmitFinalProgress = activeEntry != nil
+            shouldEmitFinalProgress = currentToken != nil
         case .idle, .stopped, .failed:
             shouldEmitFinalProgress = false
         }
@@ -185,19 +251,9 @@ public final class DabPlayer {
             emitProgress()
         }
 
-        generation &+= 1
-        producerTask?.cancel()
-        producerTask = nil
-        engine?.stop()
-        activeRing = nil
-        activeEntry = nil
-        producerFinished = false
-        completionHandled = false
-        totalDecodedFrames = 0
-        didStartEngineForGeneration = false
-        pendingPausedForGeneration = false
-        seekSettlePendingForGeneration = false
+        cancelManagedRingsAndEngine()
         cancelProgressTimer()
+        completionHandled = false
 
         let hadCurrent = currentEntry != nil
         currentEntry = nil
@@ -221,7 +277,8 @@ public final class DabPlayer {
     /// Seek to `time` in seconds. Clamped to `0...duration` and ignored when
     /// the active entry is not seekable or no entry is active.
     public func seek(to time: TimeInterval) {
-        guard let entry = activeEntry else { return }
+        reconcileAudibleEntrySwitch()
+        guard let token = currentToken, let current = managed[token] else { return }
         switch state {
         case .playing, .paused, .buffering:
             break
@@ -238,7 +295,7 @@ public final class DabPlayer {
         }
         let targetFrame = Int64((clamped * sampleRate).rounded())
         startEntry(
-            entry,
+            current.entry,
             startFrame: targetFrame,
             baseTime: clamped,
             paused: wasPaused,
@@ -249,7 +306,8 @@ public final class DabPlayer {
     /// Skip to the next queue entry, wrapping for `loopMode == .all`; ends the
     /// queue when no next entry is available.
     public func skipToNext() {
-        guard activeEntry != nil || !queueEntries.isEmpty else { return }
+        reconcileAudibleEntrySwitch()
+        guard currentToken != nil || !queueEntries.isEmpty else { return }
         if queueIndex + 1 < queueEntries.count {
             queueIndex += 1
             startEntry(
@@ -278,7 +336,8 @@ public final class DabPlayer {
     /// Skip to the previous queue entry, or restart the current entry at the
     /// queue start.
     public func skipToPrevious() {
-        guard activeEntry != nil || !queueEntries.isEmpty else { return }
+        reconcileAudibleEntrySwitch()
+        guard currentToken != nil || !queueEntries.isEmpty else { return }
         if queueIndex > 0 {
             queueIndex -= 1
             startEntry(
@@ -290,7 +349,14 @@ public final class DabPlayer {
             )
             return
         }
-        guard let entry = activeEntry ?? queueEntries.first else { return }
+        let entry: AudioEntry
+        if let token = currentToken, let current = managed[token] {
+            entry = current.entry
+        } else if let first = queueEntries.first {
+            entry = first
+        } else {
+            return
+        }
         queueIndex = 0
         startEntry(
             entry,
@@ -299,6 +365,142 @@ public final class DabPlayer {
             paused: false,
             isSeek: false
         )
+    }
+
+    // MARK: - Session and preload management
+
+    private func allocateToken() -> UInt64 {
+        nextTokenGenerator &+= 1
+        return nextTokenGenerator
+    }
+
+    private func ringCapacity() -> Int {
+        let target = max(1, Int((configuration.targetBufferDuration * sampleRate).rounded(.up)))
+        var capacity = 1
+        let minimum = max(1_024, target)
+        while capacity < minimum {
+            capacity <<= 1
+        }
+        return capacity
+    }
+
+    private func startupThreshold(capacity: Int) -> Int {
+        let desired = max(1, Int((configuration.startupBufferDuration * sampleRate).rounded(.up)))
+        return min(capacity, desired)
+    }
+
+    private func plannedNextIndex() -> Int? {
+        guard !queueEntries.isEmpty else { return nil }
+        if loopMode == .one {
+            return queueIndex
+        }
+        if queueIndex + 1 < queueEntries.count {
+            return queueIndex + 1
+        }
+        if loopMode == .all {
+            return 0
+        }
+        return nil
+    }
+
+    private func resetManagedSessionForNewEntry() {
+        for (_, state) in managed {
+            state.producerTask?.cancel()
+            retiredRings.append(state.ring)
+        }
+        managed.removeAll(keepingCapacity: true)
+        currentToken = nil
+        nextToken = nil
+        nextPlannedIndex = nil
+        completionHandled = false
+        engine?.stop()
+        engine?.setNextRing(nil)
+    }
+
+    private func cancelManagedRingsAndEngine() {
+        for (_, state) in managed {
+            state.producerTask?.cancel()
+        }
+        managed.removeAll(keepingCapacity: true)
+        currentToken = nil
+        nextToken = nil
+        nextPlannedIndex = nil
+        engine?.stop()
+        engine?.clearRingsForStop()
+        retiredRings.removeAll(keepingCapacity: true)
+    }
+
+    private func clearNextPreload() {
+        if let token = nextToken {
+            if let state = managed.removeValue(forKey: token) {
+                state.producerTask?.cancel()
+                retiredRings.append(state.ring)
+            }
+        }
+        nextToken = nil
+        nextPlannedIndex = nil
+        engine?.setNextRing(nil)
+    }
+
+    private func startPreloadIfNeeded() {
+        guard let currentTok = currentToken,
+              let current = managed[currentTok],
+              current.startupReady
+        else {
+            return
+        }
+        guard let plannedIndex = plannedNextIndex(),
+              queueEntries.indices.contains(plannedIndex)
+        else {
+            if nextToken != nil {
+                clearNextPreload()
+            }
+            return
+        }
+        let plannedEntry = queueEntries[plannedIndex]
+        if let nextTok = nextToken,
+           let existing = managed[nextTok],
+           existing.plannedQueueIndex == plannedIndex,
+           existing.entry.id == plannedEntry.id {
+            return
+        }
+
+        clearNextPreload()
+        guard let ring = PCMRingBuffer(capacityFrames: ringCapacity()) else {
+            return
+        }
+        let token = allocateToken()
+        let capacity = ring.capacityFrames
+        let threshold = startupThreshold(capacity: capacity)
+        var state = ManagedRingState(
+            token: token,
+            entry: plannedEntry,
+            ring: ring,
+            producerTask: nil,
+            isSeek: false,
+            seekBaseTime: 0,
+            seekStartFrame: 0,
+            pendingPaused: false,
+            seekSettlePending: false,
+            plannedQueueIndex: plannedIndex
+        )
+        let producer = PlaybackProducer(
+            entry: plannedEntry,
+            configuration: configuration,
+            sampleRate: sampleRate,
+            ring: ring,
+            startupFrames: threshold,
+            startFrame: 0,
+            generation: token
+        ) { [weak self] event, eventToken in
+            await self?.handle(event: event, generation: eventToken)
+        }
+        state.producerTask = Task.detached(priority: .userInitiated) {
+            await producer.run()
+        }
+        managed[token] = state
+        nextToken = token
+        nextPlannedIndex = plannedIndex
     }
 
     // MARK: - Start / seek
@@ -310,206 +512,369 @@ public final class DabPlayer {
         paused: Bool,
         isSeek: Bool
     ) {
-        generation &+= 1
-        let currentGeneration = generation
-        producerTask?.cancel()
-        producerTask = nil
-        completionHandled = false
-        producerFinished = false
-        totalDecodedFrames = 0
-        didStartEngineForGeneration = false
-        didEmitEntryChangeForGeneration = isSeek
-        pendingPausedForGeneration = paused
-        seekSettlePendingForGeneration = isSeek
-        activeEntry = entry
-        activeBaseTime = baseTime
-        activeStartFrame = startFrame
-        activeRing = nil
-        bufferedTime = nil
+        resetManagedSessionForNewEntry()
 
         if !isSeek {
             currentTime = baseTime
             duration = 0
+            bufferedTime = nil
             isSeekable = false
         } else {
             currentTime = baseTime
+            bufferedTime = nil
         }
 
         guard let engine else {
-            handleFailure(PlayerError(code: .audioOutput, message: "Audio engine is unavailable"))
+            handleFailure(
+                PlayerError(code: .audioOutput, message: "Audio engine is unavailable"),
+                failedEntryID: entry.id
+            )
             return
         }
         guard entry.source != nil || entry.resolver != nil else {
-            handleFailure(PlayerError(
-                code: .invalidSource,
-                message: "AudioEntry has neither source nor resolver"
-            ))
+            handleFailure(
+                PlayerError(
+                    code: .invalidSource,
+                    message: "AudioEntry has neither source nor resolver"
+                ),
+                failedEntryID: entry.id
+            )
             return
         }
-
-        engine.stop()
-        let newState: PlayerState = isSeek
-            ? .buffering(entryID: entry.id)
-            : .loading(entryID: entry.id)
-        setState(newState)
-        ensureProgressTimer()
-
-        let capacity = makeRingCapacity()
-        guard let ring = PCMRingBuffer(capacityFrames: capacity) else {
-            handleFailure(PlayerError(code: .audioOutput, message: "Could not allocate PCM buffer"))
+        guard let ring = PCMRingBuffer(capacityFrames: ringCapacity()) else {
+            handleFailure(
+                PlayerError(code: .audioOutput, message: "Could not allocate PCM buffer"),
+                failedEntryID: entry.id
+            )
             return
         }
         do {
             try engine.activate(ring: ring)
         } catch {
-            handleFailure(PlayerError(
-                code: .audioOutput,
-                message: "Could not configure audio output",
-                underlyingDescription: String(describing: error)
-            ))
+            handleFailure(
+                PlayerError(
+                    code: .audioOutput,
+                    message: "Could not configure audio output",
+                    underlyingDescription: String(describing: error)
+                ),
+                failedEntryID: entry.id
+            )
             return
         }
-        activeRing = ring
+        // Activate replaced the source node and reset the router current; old
+        // rings are no longer reachable from the render callback.
+        retiredRings.removeAll(keepingCapacity: true)
 
-        let startupThreshold = min(startupFrameThreshold, capacity)
+        let token = allocateToken()
+        let capacity = ring.capacityFrames
+        let threshold = startupThreshold(capacity: capacity)
+        var state = ManagedRingState(
+            token: token,
+            entry: entry,
+            ring: ring,
+            producerTask: nil,
+            isSeek: isSeek,
+            seekBaseTime: baseTime,
+            seekStartFrame: startFrame,
+            pendingPaused: paused,
+            seekSettlePending: isSeek
+        )
         let producer = PlaybackProducer(
             entry: entry,
             configuration: configuration,
             sampleRate: sampleRate,
             ring: ring,
-            startupFrames: startupThreshold,
+            startupFrames: threshold,
             startFrame: startFrame,
-            generation: currentGeneration
-        ) { [weak self] event, eventGeneration in
-            await self?.handle(event: event, generation: eventGeneration)
+            generation: token
+        ) { [weak self] event, eventToken in
+            await self?.handle(event: event, generation: eventToken)
         }
-        producerTask = Task.detached(priority: .userInitiated) {
+        state.producerTask = Task.detached(priority: .userInitiated) {
             await producer.run()
         }
-    }
+        managed[token] = state
+        currentToken = token
 
-    private var startupFrameThreshold: Int {
-        max(1, Int((configuration.startupBufferDuration * sampleRate).rounded(.up)))
-    }
-
-    private func makeRingCapacity() -> Int {
-        let target = max(1, Int((configuration.targetBufferDuration * sampleRate).rounded(.up)))
-        var capacity = 1
-        let minimum = max(1_024, target)
-        while capacity < minimum {
-            capacity <<= 1
-        }
-        return capacity
+        let newState: PlayerState = isSeek
+            ? .buffering(entryID: entry.id)
+            : .loading(entryID: entry.id)
+        setState(newState)
+        ensureProgressTimer()
     }
 
     // MARK: - Producer events
 
-    private func handle(event: PipelineEvent, generation eventGeneration: UInt64) {
-        guard eventGeneration == generation else { return }
+    private func handle(event: PipelineEvent, generation eventToken: UInt64) {
+        guard managed[eventToken] != nil else { return }
         switch event {
         case .opened(let openedDuration, let seekable):
-            duration = max(0, openedDuration)
-            isSeekable = seekable
+            guard var state = managed[eventToken] else { return }
+            state.duration = max(0, openedDuration)
+            state.isSeekable = seekable
+            managed[eventToken] = state
+            if eventToken == currentToken {
+                duration = state.duration
+                isSeekable = state.isSeekable
+                updatePlaybackPosition()
+            }
         case .startupReady:
-            handleStartupReady(eventGeneration: eventGeneration)
+            handleStartupReady(eventToken: eventToken)
         case .retrying(_, _, _):
-            switch state {
-            case .playing(let entryID):
+            guard eventToken == currentToken else { return }
+            if case .playing(let entryID) = self.state {
                 setState(.buffering(entryID: entryID))
-            case .buffering, .paused, .loading:
-                break
-            default:
-                break
             }
         case .resumed:
-            if case .buffering(let entryID) = state,
-               didStartEngineForGeneration,
-               !pendingPausedForGeneration {
+            guard eventToken == currentToken,
+                  let managedState = managed[eventToken],
+                  managedState.didStartEngine,
+                  !managedState.pendingPaused
+            else {
+                return
+            }
+            if case .buffering(let entryID) = self.state {
                 setState(.playing(entryID: entryID))
             }
         case .failed(let error):
-            handleFailure(error)
+            if eventToken == currentToken, let managedState = managed[eventToken] {
+                handleFailure(error, failedEntryID: managedState.entry.id)
+            } else if eventToken == nextToken, let failedState = managed[eventToken] {
+                if let engine,
+                   let currentTok = currentToken,
+                   let currentState = managed[currentTok],
+                   engine.routerCurrentHandle == failedState.ring.handle {
+                    // The render callback already crossed into the preloaded
+                    // entry at the audible boundary before this failure landed.
+                    performAudibleSwitch(
+                        oldToken: currentTok,
+                        oldState: currentState,
+                        newToken: eventToken,
+                        newState: failedState
+                    )
+                    handleFailure(error, failedEntryID: failedState.entry.id)
+                } else {
+                    if let removed = managed.removeValue(forKey: eventToken) {
+                        removed.producerTask?.cancel()
+                        retiredRings.append(removed.ring)
+                    }
+                    nextToken = nil
+                    nextPlannedIndex = nil
+                    engine?.setNextRing(nil)
+                }
+            }
         case .finished(let frames):
-            producerFinished = true
-            totalDecodedFrames = max(0, frames)
-            if let ring = activeRing,
-               Int64(ring.framesRead) >= totalDecodedFrames {
+            guard var managedState = managed[eventToken] else { return }
+            managedState.producerFinished = true
+            managedState.totalDecodedFrames = max(0, frames)
+            managed[eventToken] = managedState
+            if eventToken == currentToken,
+               Int64(managedState.ring.framesRead) >= managedState.totalDecodedFrames {
                 progressTick()
             }
         }
     }
 
-    private func handleStartupReady(eventGeneration: UInt64) {
-        guard eventGeneration == generation, !didStartEngineForGeneration else { return }
-        didStartEngineForGeneration = true
-        guard let entryID = activeEntry?.id else { return }
+    private func handleStartupReady(eventToken: UInt64) {
+        guard var managedState = managed[eventToken] else { return }
+        if eventToken == currentToken {
+            guard !managedState.didStartEngine else { return }
+            managedState.didStartEngine = true
+            managedState.startupReady = true
+            managed[eventToken] = managedState
 
-        if pendingPausedForGeneration {
-            state = .paused(entryID: entryID)
-            emit(.stateChanged(state))
-            if seekSettlePendingForGeneration {
-                seekSettlePendingForGeneration = false
+            let entryID = managedState.entry.id
+            if managedState.pendingPaused {
+                managed[eventToken]?.pendingPaused = false
+                self.state = .paused(entryID: entryID)
+                emit(.stateChanged(self.state))
+                if managed[eventToken]?.seekSettlePending == true {
+                    managed[eventToken]?.seekSettlePending = false
+                    updatePlaybackPosition()
+                    emitProgress()
+                }
+                startPreloadIfNeeded()
+                return
+            }
+
+            guard let engine else {
+                handleFailure(
+                    PlayerError(code: .audioOutput, message: "Audio engine is unavailable"),
+                    failedEntryID: entryID
+                )
+                return
+            }
+            do {
+                try engine.start()
+            } catch {
+                handleFailure(PlayerError(
+                    code: .audioOutput,
+                    message: "Could not start audio output",
+                    underlyingDescription: String(describing: error)
+                ), failedEntryID: entryID)
+                return
+            }
+
+            let shouldEmitEntry = !managedState.didEmitEntryChange
+            if shouldEmitEntry {
+                managed[eventToken]?.didEmitEntryChange = true
+                currentEntry = managedState.entry
+            }
+            let previous = self.state
+            let playingState = PlayerState.playing(entryID: entryID)
+            self.state = playingState
+            if shouldEmitEntry {
+                emit(.currentEntryChanged(entryID: entryID))
+            }
+            if previous != playingState {
+                emit(.stateChanged(playingState))
+            }
+            guard currentToken == eventToken else { return }
+            if managed[eventToken]?.seekSettlePending == true {
+                managed[eventToken]?.seekSettlePending = false
                 updatePlaybackPosition()
                 emitProgress()
             }
-            return
-        }
-
-        guard let engine else {
-            handleFailure(PlayerError(code: .audioOutput, message: "Audio engine is unavailable"))
-            return
-        }
-        do {
-            try engine.start()
-        } catch {
-            handleFailure(PlayerError(
-                code: .audioOutput,
-                message: "Could not start audio output",
-                underlyingDescription: String(describing: error)
-            ))
-            return
-        }
-
-        state = .playing(entryID: entryID)
-        if !didEmitEntryChangeForGeneration {
-            didEmitEntryChangeForGeneration = true
-            currentEntry = activeEntry
-            emit(.currentEntryChanged(entryID: entryID))
-        }
-        emit(.stateChanged(.playing(entryID: entryID)))
-        if seekSettlePendingForGeneration {
-            seekSettlePendingForGeneration = false
-            updatePlaybackPosition()
-            emitProgress()
+            startPreloadIfNeeded()
+        } else if eventToken == nextToken {
+            guard !managedState.startupReady else { return }
+            managedState.startupReady = true
+            managed[eventToken] = managedState
+            guard nextToken == eventToken, let engine else { return }
+            engine.setNextRing(managedState.ring)
+            _ = promoteCurrentIfExhaustedAndNextReady()
         }
     }
 
-    private func handleFailure(_ error: PlayerError) {
-        producerTask?.cancel()
-        producerTask = nil
-        engine?.stop()
-        activeRing = nil
-        producerFinished = false
-        didStartEngineForGeneration = false
-        cancelProgressTimer()
-        let failedEntryID = activeEntry?.id
-        let hadCurrent = currentEntry != nil
-        if hadCurrent, currentEntry?.id != failedEntryID {
-            currentEntry = nil
-            emit(.currentEntryChanged(entryID: nil))
+    // MARK: - Audible boundary and fallback
+
+    private func reconcileAudibleEntrySwitch() {
+        guard let engine,
+              let oldToken = currentToken,
+              let oldState = managed[oldToken],
+              let routerCurrent = engine.routerCurrentHandle,
+              routerCurrent != oldState.ring.handle,
+              let newToken = nextToken,
+              let newState = managed[newToken],
+              routerCurrent == newState.ring.handle
+        else {
+            return
         }
-        state = .failed(entryID: failedEntryID, error: error)
-        emit(.stateChanged(state))
+        performAudibleSwitch(
+            oldToken: oldToken,
+            oldState: oldState,
+            newToken: newToken,
+            newState: newState
+        )
+    }
+
+    private func promoteCurrentIfExhaustedAndNextReady() -> Bool {
+        guard let engine, engine.isManualRendering,
+              let currentTok = currentToken,
+              let current = managed[currentTok],
+              current.producerFinished,
+              Int64(current.ring.framesRead) >= current.totalDecodedFrames,
+              let nextTok = nextToken,
+              let next = managed[nextTok],
+              next.startupReady
+        else {
+            return false
+        }
+        switch state {
+        case .playing, .buffering:
+            break
+        default:
+            return false
+        }
+        guard engine.promoteNextIfReady() else { return false }
+        reconcileAudibleEntrySwitch()
+        return true
+    }
+
+    private func performAudibleSwitch(
+        oldToken: UInt64,
+        oldState: ManagedRingState,
+        newToken: UInt64,
+        newState: ManagedRingState
+    ) {
+        guard currentToken == oldToken else { return }
+
+        // Final progress snapshot for the entry that just ended audibly.
+        let oldRead = Double(oldState.ring.framesRead)
+        var oldPosition = oldState.seekBaseTime + oldRead / sampleRate
+        if oldState.duration > 0 {
+            oldPosition = min(oldPosition, oldState.duration)
+        }
+        currentTime = max(0, oldPosition)
+        duration = oldState.duration
+        if oldState.duration > 0 {
+            let oldBuffered = oldState.seekBaseTime + Double(oldState.ring.framesWritten) / sampleRate
+            bufferedTime = min(oldState.duration, max(oldState.seekBaseTime, oldBuffered))
+        } else {
+            bufferedTime = nil
+        }
+        emitProgress()
+        guard currentToken == oldToken else { return }
+
+        if let removed = managed.removeValue(forKey: oldToken) {
+            removed.producerTask?.cancel()
+        }
+
+        var promoted = newState
+        promoted.didStartEngine = true
+        promoted.startupReady = true
+        promoted.didEmitEntryChange = true
+        if let planned = promoted.plannedQueueIndex {
+            queueIndex = planned
+        }
+        managed[newToken] = promoted
+        currentToken = newToken
+        nextToken = nil
+        nextPlannedIndex = nil
+        completionHandled = false
+
+        currentEntry = promoted.entry
+        duration = promoted.duration
+        isSeekable = promoted.isSeekable
+
+        let previousState = state
+        let newPlayerState: PlayerState
+        if case .paused = state {
+            newPlayerState = .paused(entryID: promoted.entry.id)
+        } else {
+            newPlayerState = .playing(entryID: promoted.entry.id)
+        }
+        state = newPlayerState
+        updatePlaybackPosition()
+        emit(.currentEntryChanged(entryID: promoted.entry.id))
+        if previousState != newPlayerState {
+            emit(.stateChanged(newPlayerState))
+        }
+        guard currentToken == newToken else { return }
+        startPreloadIfNeeded()
     }
 
     private func finishCurrentEntry() {
-        guard !completionHandled else { return }
+        guard !completionHandled,
+              let token = currentToken,
+              let current = managed[token]
+        else {
+            return
+        }
         completionHandled = true
         updatePlaybackPosition()
+        duration = current.duration
         emitProgress()
+        guard currentToken == token else { return }
 
-        if loopMode == .one, let entry = activeEntry {
-            startEntry(entry, startFrame: 0, baseTime: 0, paused: false, isSeek: false)
+        if loopMode == .one {
+            startEntry(
+                current.entry,
+                startFrame: 0,
+                baseTime: 0,
+                paused: false,
+                isSeek: false
+            )
             return
         }
         if queueIndex + 1 < queueEntries.count {
@@ -534,27 +899,19 @@ public final class DabPlayer {
             )
             return
         }
-        finishQueuePlayback()
+        finishQueuePlayback(emitFinalProgress: false)
     }
 
-    private func finishQueuePlayback(emitFinalProgress: Bool = false) {
-        if emitFinalProgress, activeEntry != nil {
+    private func finishQueuePlayback(emitFinalProgress: Bool) {
+        if emitFinalProgress, currentToken != nil, let state = managed[currentToken ?? 0] {
             updatePlaybackPosition()
+            duration = state.duration
             emitProgress()
         }
-        generation &+= 1
-        producerTask?.cancel()
-        producerTask = nil
-        engine?.stop()
-        activeRing = nil
-        activeEntry = nil
-        producerFinished = false
-        completionHandled = false
-        totalDecodedFrames = 0
-        didStartEngineForGeneration = false
-        pendingPausedForGeneration = false
-        seekSettlePendingForGeneration = false
+        cancelManagedRingsAndEngine()
         cancelProgressTimer()
+        completionHandled = false
+
         let hadCurrent = currentEntry != nil
         currentEntry = nil
         currentTime = 0
@@ -569,17 +926,27 @@ public final class DabPlayer {
         }
     }
 
+    private func handleFailure(_ error: PlayerError, failedEntryID: String? = nil) {
+        let failedID = failedEntryID ?? currentEntry?.id
+        cancelManagedRingsAndEngine()
+        cancelProgressTimer()
+        bufferedTime = nil
+        let hadCurrent = currentEntry != nil
+        if hadCurrent, currentEntry?.id != failedID {
+            currentEntry = nil
+            emit(.currentEntryChanged(entryID: nil))
+        }
+        state = .failed(entryID: failedID, error: error)
+        emit(.stateChanged(state))
+    }
+
     // MARK: - Progress
 
     private func ensureProgressTimer() {
         guard progressTask == nil else { return }
         progressTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                do {
-                    try await Task.sleep(nanoseconds: 125_000_000)
-                } catch {
-                    break
-                }
+                try? await Task.sleep(nanoseconds: 125_000_000)
                 guard let self, !Task.isCancelled else { break }
                 self.progressTick()
             }
@@ -592,17 +959,22 @@ public final class DabPlayer {
     }
 
     private func progressTick() {
-        guard let ring = activeRing, activeEntry != nil else { return }
-        updatePlaybackPosition(ring: ring)
+        guard let engine, currentToken != nil else { return }
+        reconcileAudibleEntrySwitch()
+        if promoteCurrentIfExhaustedAndNextReady() {
+            reconcileAudibleEntrySwitch()
+        }
+        guard let token = currentToken, let current = managed[token] else { return }
+        updatePlaybackPosition()
 
-        if didStartEngineForGeneration {
+        if current.didStartEngine {
             switch state {
             case .playing(let entryID):
-                if ring.lastRenderUnderrun {
+                if engine.lastRenderUnderrun {
                     setState(.buffering(entryID: entryID))
                 }
             case .buffering(let entryID):
-                if !ring.lastRenderUnderrun, !pendingPausedForGeneration {
+                if !engine.lastRenderUnderrun, !current.pendingPaused {
                     setState(.playing(entryID: entryID))
                 }
             default:
@@ -614,34 +986,42 @@ public final class DabPlayer {
             emitProgress()
         }
 
-        if producerFinished,
-           Int64(ring.framesRead) >= totalDecodedFrames,
-           !completionHandled {
-            switch state {
-            case .playing, .buffering, .paused:
-                finishCurrentEntry()
-            default:
-                break
+        guard currentToken == token, let refreshed = managed[token] else { return }
+        guard refreshed.producerFinished,
+              Int64(refreshed.ring.framesRead) >= refreshed.totalDecodedFrames,
+              !completionHandled
+        else {
+            return
+        }
+
+        if let nextTok = nextToken, let nextState = managed[nextTok] {
+            if engine.routerCurrentHandle == nextState.ring.handle {
+                reconcileAudibleEntrySwitch()
+            } else if nextState.startupReady {
+                if promoteCurrentIfExhaustedAndNextReady() {
+                    reconcileAudibleEntrySwitch()
+                }
+            } else if case .playing(let entryID) = state {
+                setState(.buffering(entryID: entryID))
             }
+        } else {
+            finishCurrentEntry()
         }
     }
 
     private func updatePlaybackPosition() {
-        updatePlaybackPosition(ring: activeRing)
-    }
-
-    private func updatePlaybackPosition(ring: PCMRingBuffer?) {
-        let framesRead = Double(ring?.framesRead ?? 0)
-        let framesWritten = Double(ring?.framesWritten ?? 0)
-        var position = activeBaseTime + framesRead / sampleRate
-        if duration > 0 {
-            position = min(position, duration)
+        guard let token = currentToken, let current = managed[token] else { return }
+        let framesRead = Double(current.ring.framesRead)
+        let framesWritten = Double(current.ring.framesWritten)
+        var position = current.seekBaseTime + framesRead / sampleRate
+        if current.duration > 0 {
+            position = min(position, current.duration)
         }
         currentTime = max(0, position)
 
-        if duration > 0 {
-            let buffered = activeBaseTime + framesWritten / sampleRate
-            bufferedTime = min(duration, max(activeBaseTime, buffered))
+        if current.duration > 0 {
+            let buffered = current.seekBaseTime + framesWritten / sampleRate
+            bufferedTime = min(current.duration, max(current.seekBaseTime, buffered))
         } else {
             bufferedTime = nil
         }

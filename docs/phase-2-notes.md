@@ -1,0 +1,76 @@
+# Phase 2 Notes — Preloaded Gapless Queue Transitions
+
+- **Status:** Phase 2 core implemented in progress
+- **Date:** 2026-12-18
+- **Scope:** preloading the next entry into a second bounded ring, atomic
+  current/next handoff in the render callback, gapless loop modes, and queue
+  edits without interrupting the current entry
+
+## Implemented behavior
+
+- **Ring router:** `CDabPlayerRing` adds `DRRingRouter`, an atomic current/next
+  ring pointer pair. The `AVAudioSourceNode` render callback reads the current
+  ring; when current is source-ended and drained, it atomically promotes the
+  next ring and continues filling the same callback. There is no silence,
+  dropped frame, or duplicated frame at the boundary.
+- **Preload producer:** `DabPlayer` starts a second background
+  `PlaybackProducer` for the planned next entry once the current entry reaches
+  startup readiness. The next entry is resolved/decoded into its own bounded
+  ring, and its ring is staged as the renderer's `next` only after it reaches
+  the startup threshold (or ends). Each managed entry tracks its own duration,
+  seekability, token, producer task, and decoded-frame counts.
+- **Queue planning:** `plannedNextIndex()` drives preload for normal queue
+  advance, `loopMode == .one` (repeat the same entry), and `loopMode == .all`
+  (wrap to queue index 0). Changing `loopMode` while playing refreshes the
+  staged preload.
+- **Queue edits:** `appendToQueue` and `replaceUpcoming` reconcile any already
+  audible switch first, update the linear queue, cancel/replace the staged
+  preload, and keep the current entry and engine running uninterrupted.
+- **Audible boundary reconciliation:** the main actor detects audible switches
+  from the router's atomic current handle, emits the old entry's final progress
+  and the new entry's `currentEntryChanged`, updates `currentTime`, `duration`,
+  `isSeekable`, `bufferedTime`, and queue index, then refreshes the next
+  preload. In manual rendering, an already-drained current and ready next ring
+  are promoted from the main actor when no render callback is auto-running.
+- **Fallback behavior:** if a preloaded entry fails before becoming ready (or
+  its producer terminates), the failure is kept off the current playback; at
+  the current entry's end the normal loading path retries/advances. Terminal
+  failure of the audible entry still follows `.failed` semantics.
+
+## Verification
+
+New and existing production tests (22 total) pass on macOS; ThreadSanitizer
+ring test passes; generic iOS Simulator build succeeds:
+
+- `testGaplessJoinAcrossQueueEntriesIsSampleAccurate` renders five 4,096-frame
+  chunks of entry A, then one 4,096-frame chunk crossing the 22,050-frame
+  boundary. The crossing chunk is exactly the final 1,570 frames of A followed
+  by the first 2,526 frames of B (both channels bit-exact), with no zero gap;
+  after reconciliation `currentEntry` is B and final A progress was emitted.
+- `testLoopModeOneAndAllRepeatGaplessly` verifies `.one` repeats A across the
+  boundary sample-exactly, and `.all` wraps A → B → A across a two-entry queue.
+- `testAppendAndReplaceUpcomingUpdatePreloadWithoutInterruptingCurrent` appends
+  B, observes B staged, replaces upcoming with C, observes C staged while A
+  keeps playing, then crosses A → C bit-exactly with only `a`, `c`, `nil` entry
+  change events recorded.
+- All prior single-entry, remote, pause/resume/seek, queue advance, scoring,
+  cancel/retry, engine, decoder, and ring tests remain green.
+
+## Remaining limits and follow-ups
+
+- **Event timing on device:** entry-change events and final progress for the
+  outgoing entry are emitted when the main actor reconciles the atomic switch
+  (timer tick on device), not from a render-thread timestamp. Output audio is
+  sample-exact at the boundary, but audible-boundary event timing tolerance
+  still needs device validation and likely a Phase 3 refinement.
+- **Preload failure edge:** failure of a staged preload before it is promoted
+  falls back to the non-gapless loading path at the boundary; there is a small
+  crossing race window if a queue edit/failure lands at the exact render switch
+  instant (router next pointer is atomic, retired rings are retained for the
+  session where replacement raced).
+- **Startup threshold for preload:** the staged ring becomes eligible at the
+  configured startup threshold; if the next stream stalls after the switch, the
+  existing underrun/retry states handle it rather than waiting for the entire
+  next entry.
+- **Real device validation, MP3 HTTP byte-level seek, `assumeEncoderDelay`,
+  ICY metadata, and FLAC/Ogg** remain follow-ups from Phase 1/Phase 0.

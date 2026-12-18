@@ -9,6 +9,7 @@ enum PlaybackEngineMode: Sendable {
 enum PlaybackEngineError: Error, CustomStringConvertible, Sendable {
     case formatCreationFailed
     case bufferCreationFailed
+    case routerCreationFailed
     case engineStartFailed(String)
     case manualRenderingFailed(String)
 
@@ -16,6 +17,7 @@ enum PlaybackEngineError: Error, CustomStringConvertible, Sendable {
         switch self {
         case .formatCreationFailed: return "failed to create stereo output format"
         case .bufferCreationFailed: return "failed to allocate audio buffer"
+        case .routerCreationFailed: return "failed to allocate ring router"
         case .engineStartFailed(let reason): return "AVAudioEngine failed to start: \(reason)"
         case .manualRenderingFailed(let reason): return "manual rendering failed: \(reason)"
         }
@@ -40,7 +42,7 @@ final class PlaybackEngine: @unchecked Sendable {
 
     private let maximumFrameCount: AVAudioFrameCount = 4_096
     private var sourceNode: AVAudioSourceNode?
-    private(set) var ring: PCMRingBuffer?
+    let router: PCMRingRouter
     private let timePitch = AVAudioUnitTimePitch()
     private var timePitchAttached = false
     private var timePitchConnected = false
@@ -65,8 +67,12 @@ final class PlaybackEngine: @unchecked Sendable {
         ) else {
             throw PlaybackEngineError.formatCreationFailed
         }
+        guard let router = PCMRingRouter() else {
+            throw PlaybackEngineError.routerCreationFailed
+        }
         self.format = format
         self.sampleRate = resolvedSampleRate
+        self.router = router
     }
 
     deinit {
@@ -87,6 +93,9 @@ final class PlaybackEngine: @unchecked Sendable {
         if volumeStorage != 1.0 {
             engine.mainMixerNode.outputVolume = volumeStorage
         }
+        let activeRouter = router
+        activeRouter.setNext(nil)
+        activeRouter.setCurrent(ring)
 
         let node = AVAudioSourceNode(format: format) { _, _, frameCount, audioBufferList -> OSStatus in
             let requested = Int(frameCount)
@@ -95,19 +104,19 @@ final class PlaybackEngine: @unchecked Sendable {
                   let leftData = buffers[0].mData,
                   let rightData = buffers[1].mData
             else {
-                ring.setLastRenderUnderrun(true)
+                activeRouter.setLastRenderUnderrun(true)
                 return noErr
             }
             let left = leftData.assumingMemoryBound(to: Float.self)
             let right = rightData.assumingMemoryBound(to: Float.self)
-            let read = ring.read(left: left, right: right, frameCount: requested)
+            let read = activeRouter.read(left: left, right: right, frameCount: requested)
             if read < requested {
                 let missing = (requested - read) * MemoryLayout<Float>.size
                 memset(left + read, 0, missing)
                 memset(right + read, 0, missing)
-                ring.setLastRenderUnderrun(true)
+                activeRouter.setLastRenderUnderrun(true)
             } else {
-                ring.setLastRenderUnderrun(false)
+                activeRouter.setLastRenderUnderrun(false)
             }
             return noErr
         }
@@ -126,7 +135,6 @@ final class PlaybackEngine: @unchecked Sendable {
             engine.connect(node, to: engine.mainMixerNode, format: format)
         }
         sourceNode = node
-        self.ring = ring
 
         if isManualRendering, !manualModeEnabled {
             try engine.enableManualRenderingMode(
@@ -196,16 +204,38 @@ final class PlaybackEngine: @unchecked Sendable {
         }
     }
 
+    /// Sets the preloaded next ring for gapless handoff; nil clears it.
+    func setNextRing(_ ring: PCMRingBuffer?) {
+        router.setNext(ring)
+    }
+
+    /// Clears ring references after the engine has been stopped so retired
+    /// rings can be released safely.
+    func clearRingsForStop() {
+        router.setNext(nil)
+        router.setCurrent(nil)
+    }
+
+    /// Handle of the ring currently read by the render callback, for main-actor
+    /// reconciliation of audible entry switches.
+    var routerCurrentHandle: OpaquePointer? {
+        router.currentHandle
+    }
+
+    func promoteNextIfReady() -> Bool {
+        router.promoteNextIfReady()
+    }
+
     var framesRead: UInt64 {
-        ring?.framesRead ?? 0
+        router.framesRead
     }
 
     var framesWritten: UInt64 {
-        ring?.framesWritten ?? 0
+        router.framesWritten
     }
 
     var lastRenderUnderrun: Bool {
-        ring?.lastRenderUnderrun ?? false
+        router.lastRenderUnderrun
     }
 
     func renderOffline(maxFrames: Int) throws -> StereoSamples {

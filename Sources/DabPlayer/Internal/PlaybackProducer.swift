@@ -94,6 +94,7 @@ final class PlaybackProducer: @unchecked Sendable {
                     }
                     if Task.isCancelled { return }
                     if framesRead == 0 {
+                        ring.markSourceEnded()
                         if !didBecomeReady {
                             didBecomeReady = true
                             await onEvent(.startupReady, generation)

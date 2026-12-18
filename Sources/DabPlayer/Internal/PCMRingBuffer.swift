@@ -8,7 +8,7 @@ import Foundation
 /// `read`. The ring object itself must be retained for the lifetime of the
 /// render callback.
 final class PCMRingBuffer: @unchecked Sendable {
-    private let handle: OpaquePointer
+    let handle: OpaquePointer
     let capacityFrames: Int
 
     init?(capacityFrames: Int) {
@@ -49,6 +49,14 @@ final class PCMRingBuffer: @unchecked Sendable {
         DRPCMRingBufferSetLastRenderUnderrun(handle, didUnderrun ? 1 : 0)
     }
 
+    func markSourceEnded() {
+        DRPCMRingBufferMarkSourceEnded(handle)
+    }
+
+    var sourceEnded: Bool {
+        DRPCMRingBufferSourceEnded(handle) != 0
+    }
+
     @discardableResult
     func write(left: UnsafePointer<Float>, right: UnsafePointer<Float>, frameCount: Int) -> Int {
         Int(DRPCMRingBufferWriteStereo(handle, left, right, frameCount))
@@ -61,5 +69,64 @@ final class PCMRingBuffer: @unchecked Sendable {
         frameCount: Int
     ) -> Int {
         Int(DRPCMRingBufferReadStereo(handle, left, right, frameCount))
+    }
+}
+
+/// Swift owner for the C current/next ring router used by the render callback.
+final class PCMRingRouter: @unchecked Sendable {
+    private let handle: OpaquePointer
+
+    init?() {
+        guard let handle = DRRingRouterCreate() else { return nil }
+        self.handle = handle
+    }
+
+    deinit {
+        DRRingRouterDestroy(handle)
+    }
+
+    func setCurrent(_ ring: PCMRingBuffer?) {
+        DRRingRouterSetCurrent(handle, ring?.handle)
+    }
+
+    func setNext(_ ring: PCMRingBuffer?) {
+        DRRingRouterSetNext(handle, ring?.handle)
+    }
+
+    var currentHandle: OpaquePointer? {
+        DRRingRouterGetCurrent(handle)
+    }
+
+    var switchCount: UInt64 {
+        DRRingRouterSwitchCount(handle)
+    }
+
+    var framesRead: UInt64 {
+        DRRingRouterCurrentFramesRead(handle)
+    }
+
+    var framesWritten: UInt64 {
+        DRRingRouterCurrentFramesWritten(handle)
+    }
+
+    var lastRenderUnderrun: Bool {
+        DRRingRouterLastRenderUnderrun(handle) != 0
+    }
+
+    func setLastRenderUnderrun(_ didUnderrun: Bool) {
+        DRRingRouterSetLastRenderUnderrun(handle, didUnderrun ? 1 : 0)
+    }
+
+    func promoteNextIfReady() -> Bool {
+        DRRingRouterPromoteNextIfReady(handle) != 0
+    }
+
+    @discardableResult
+    func read(
+        left: UnsafeMutablePointer<Float>,
+        right: UnsafeMutablePointer<Float>,
+        frameCount: Int
+    ) -> Int {
+        Int(DRRingRouterReadStereo(handle, left, right, frameCount))
     }
 }
