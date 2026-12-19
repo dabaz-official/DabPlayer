@@ -110,9 +110,13 @@ Full suite currently has 34 tests.
 - AirPlay 2 evaluation is architecture-level only (see below); no AirPlay 2
   hardware/device route validation, latency measurement, or multi-route test was
   possible in this environment.
-- Built-in macOS speaker real-time validation is recorded in
-  [`macos-realtime-validation.md`](macos-realtime-validation.md); iOS device,
-  external routes, and AirPlay hardware validation remain open.
+- Built-in macOS speaker and AirPods Pro real-time validation is recorded in
+  [`macos-realtime-validation.md`](macos-realtime-validation.md); iPhone 16 Pro
+  and AirPods Pro iOS validation is recorded in
+  [`ios-realtime-validation.md`](ios-realtime-validation.md). On-device
+  Instruments Allocations/Leaks (blocked by Xcode 27.2/iOS 27.3 dyld-overlap
+  timeline error), other external routes, and AirPlay hardware validation
+  remain open.
 - FLAC support is implemented through the system AudioToolbox decoder; see
   [`flac-support.md`](flac-support.md). Ogg Vorbis is deferred per
   [`adr/0002-defer-ogg-vorbis.md`](adr/0002-defer-ogg-vorbis.md).

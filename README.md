@@ -92,6 +92,8 @@ network buffer -> demuxer -> decoder -> PCM ring buffer -> Deck
   seek, and verification notes
 - [`docs/macos-realtime-validation.md`](docs/macos-realtime-validation.md) —
   recorded macOS hardware real-time validation results and remaining limits
+- [`docs/ios-realtime-validation.md`](docs/ios-realtime-validation.md) —
+  recorded iPhone/AirPods real-time validation results and remaining limits
 - [`docs/adr/0001-foundation.md`](docs/adr/0001-foundation.md) — architecture
   decision: standalone native streaming core with host-owned product state
 - [`docs/adr/0002-defer-ogg-vorbis.md`](docs/adr/0002-defer-ogg-vorbis.md) —
