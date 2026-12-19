@@ -237,11 +237,14 @@ public protocol DabPlayerDelegate: AnyObject {
   opening before consuming retry budget. M4A's `moov` sample tables are read by the
   AudioToolbox callback parser through the range-addressable byte source to
   jump directly to byte offsets. The byte-range windowed-decode planner covers
-  LAME `Info` CBR and `Xing` VBR MP3 at matching or resampled integer output
-  sample rates;
-  metadata-less/untagged MP3, unlocatable VBR anchors, and non-integer output
-  rates fall back to the system callback seek (which scans compressed bytes
-  forward). Native `.flac` files use the system AudioToolbox FLAC decoder,
+  LAME `Info` CBR, `Xing` VBR, and untagged CBR MP3 at matching or resampled
+  integer output sample rates; untagged CBR duration is estimated from the
+  first frame's bitrate and file length instead of scanning the stream.
+  Untagged streams that fail CBR frame validation, unlocatable VBR anchors,
+  and non-integer output rates fall back to the system callback seek (which
+  scans compressed bytes forward); when `assumeEncoderDelay` is enabled for an
+  untagged stream, the full decoder path is used so the assumed trim stays
+  authoritative. Native `.flac` files use the system AudioToolbox FLAC decoder,
   preserve STREAMINFO valid-frame trimming, and support local/remote Range
   playback. Fixed-blocksize FLAC uses a bounded byte-range seek planner over
   STREAMINFO, optional SEEKTABLE hints, and CRC-validated frame headers; a
@@ -505,12 +508,14 @@ Resolved by Phase 0:
   trim metadata; untagged MP3 requires the documented opt-in assumption.
 - **Seek accuracy:** frame-exact on the tested MP3 and M4A fixtures. M4A uses
   `moov` Range access; the bounded byte-range planner/windowed decoder covers
-  LAME `Info` CBR and `Xing` VBR MP3, including resampled integer output rates
-  (36,361 bytes / 5 GETs to target PCM in the 15 s CBR fixture versus 114,688 /
-  14 GETs scanning via system callbacks; VBR planning alone is 24,576 bytes /
-  3 GETs). Unsupported or ambiguous MP3 cases fall back to the scanned
-  callback seek. Resampled duration reporting scales `ExtAudioFile`'s native
-  file-length frames onto the client output rate.
+  LAME `Info` CBR, `Xing` VBR, and untagged CBR MP3, including resampled
+  integer output rates (36,361 bytes / 5 GETs to target PCM in the 15 s CBR
+  fixture versus 114,688 / 14 GETs scanning via system callbacks; VBR planning
+  alone is 24,576 bytes / 3 GETs). Unsupported or ambiguous MP3 cases fall back
+  to the scanned callback seek. Untagged CBR duration is estimated from the
+  first frame's bitrate and file size so opening a remote stream does not
+  scan the whole file. Resampled duration reporting scales `ExtAudioFile`'s
+  native file-length frames onto the client output rate.
 
 Implemented in Phase 1 (from the Phase 0 proposals):
 
@@ -544,8 +549,8 @@ Known limits and open verification beyond the v1.0 API contract:
   [`ios-realtime-validation.md`](ios-realtime-validation.md).
 - `assumeEncoderDelay` is implemented for metadata-less MP3 as documented
   above; the VBR/resampled byte-range seek planner is implemented for
-  tagged `Xing`/`Info` streams, while metadata-less MP3 and ambiguous VBR
-  anchors still fall back to the scanned callback seek.
+  `Xing`/`Info` streams and untagged CBR, while ambiguous VBR anchors still
+  fall back to the scanned callback seek.
 - FLAC is implemented through AudioToolbox plus a bounded fixed-block seek
   planner (see [`flac-support.md`](flac-support.md)); Ogg Vorbis is deferred per
   [`adr/0002-defer-ogg-vorbis.md`](adr/0002-defer-ogg-vorbis.md). Adding it

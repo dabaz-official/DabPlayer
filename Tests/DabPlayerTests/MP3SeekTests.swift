@@ -67,6 +67,106 @@ final class MP3SeekTests: XCTestCase {
         ))
     }
 
+    func testUntaggedCBRPlannerMatchesReferenceAndAvoidsWholeFileFetch() throws {
+        let fixture = "pair_a_no_lame_header.mp3"
+        let reference = try decodeReferenceFixture(fixture)
+        XCTAssertEqual(reference.frameCount, 24_192)
+        let targetFrame: Int64 = 11_025 // 0.25 s
+        let file = try FileByteSource(url: TestFixtures.url(fixture))
+        let plan = try XCTUnwrap(try MP3SeekPlanner.makePlan(
+            source: file,
+            targetOutputFrame: targetFrame,
+            outputSampleRate: 44_100
+        ))
+        XCTAssertTrue(plan.headerPrefix.isEmpty)
+        XCTAssertEqual(plan.duration, Double(reference.frameCount) / 44_100, accuracy: 0.03)
+
+        let window = WindowedByteSource(
+            base: file,
+            startOffset: plan.anchorByteOffset,
+            prefix: plan.headerPrefix
+        )
+        let decoder = try PCMDecoder(source: window, preferredFileTypeHint: kAudioFileMP3Type)
+        _ = try decoder.configure(sampleRate: 44_100, queryDuration: false)
+        let available = reference.frameCount - Int(targetFrame)
+        let pcm = try readAfterDiscard(
+            decoder: decoder,
+            discardFrames: plan.discardFrames,
+            wantedFrames: available
+        )
+        let start = Int(targetFrame)
+        XCTAssertEqual(pcm.frameCount, available)
+        XCTAssertEqual(pcm.left, Array(reference.left[start..<reference.frameCount]))
+        XCTAssertEqual(pcm.right, Array(reference.right[start..<reference.frameCount]))
+
+        // Repeating the untagged fixture yields a long CBR stream; opening it
+        // for duration and planning a seek must touch only bounded header and
+        // anchor ranges, not the whole file.
+        let temporaryDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dabplayer-untagged-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: temporaryDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temporaryDirectory) }
+        let fixtureData = try Data(contentsOf: TestFixtures.url(fixture))
+        let longName = "untagged-long.mp3"
+        var repeated = Data()
+        for _ in 0..<30 {
+            repeated.append(fixtureData)
+        }
+        try repeated.write(to: temporaryDirectory.appendingPathComponent(longName))
+        let server = try LocalTestServer(fixtures: temporaryDirectory)
+        defer { server.stop() }
+        let source = try HTTPRangeByteSource(
+            url: server.url(for: longName),
+            headers: [:],
+            blockSize: 8_192,
+            maxCachedBlocks: 16
+        )
+        let decoderForDuration = try PCMDecoder(source: source)
+        let info = try decoderForDuration.configure(sampleRate: 44_100)
+        XCTAssertEqual(info.duration, Double(reference.frameCount) * 30 / 44_100, accuracy: 0.05)
+        XCTAssertLessThan(source.fetchedPayloadBytes, 64_000)
+        XCTAssertLessThanOrEqual(source.payloadRequestCount, 4)
+
+        let longPlan = try XCTUnwrap(try MP3SeekPlanner.makePlan(
+            source: source,
+            targetOutputFrame: 44_100 * 5,
+            outputSampleRate: 44_100
+        ))
+        XCTAssertTrue(longPlan.headerPrefix.isEmpty)
+        XCTAssertLessThan(source.fetchedPayloadBytes, 96_000)
+        XCTAssertLessThanOrEqual(source.payloadRequestCount, 6)
+    }
+
+    func testUntaggedCBRPlannerResampledMatchesReference() throws {
+        let fixture = "pair_a_no_lame_header.mp3"
+        let reference = try decodeReferenceFixture(fixture, sampleRate: 48_000)
+        let targetFrame: Int64 = 24_000 // 0.5 s at 48 kHz
+        let file = try FileByteSource(url: TestFixtures.url(fixture))
+        let plan = try XCTUnwrap(try MP3SeekPlanner.makePlan(
+            source: file,
+            targetOutputFrame: targetFrame,
+            outputSampleRate: 48_000
+        ))
+        XCTAssertTrue(plan.headerPrefix.isEmpty)
+        let window = WindowedByteSource(
+            base: file,
+            startOffset: plan.anchorByteOffset,
+            prefix: plan.headerPrefix
+        )
+        let decoder = try PCMDecoder(source: window, preferredFileTypeHint: kAudioFileMP3Type)
+        _ = try decoder.configure(sampleRate: 48_000, queryDuration: false)
+        let wanted = min(8_192, reference.frameCount - Int(targetFrame))
+        let pcm = try readAfterDiscard(
+            decoder: decoder,
+            discardFrames: plan.discardFrames,
+            wantedFrames: wanted
+        )
+        let start = Int(targetFrame)
+        XCTAssertEqual(pcm.frameCount, wanted)
+        XCTAssertEqual(pcm.left, Array(reference.left[start..<(start + wanted)]))
+        XCTAssertEqual(pcm.right, Array(reference.right[start..<(start + wanted)]))
+    }
+
     func testPlannerOverLocalHTTPUsesBoundedSeekBytes() throws {
         let server = try LocalTestServer()
         defer { server.stop() }
@@ -264,6 +364,62 @@ final class MP3SeekTests: XCTestCase {
         XCTAssertEqual(pcm.frameCount, 16_384)
         XCTAssertEqual(pcm.left, Array(reference.left[start..<(start + 16_384)]))
         XCTAssertEqual(pcm.right, Array(reference.right[start..<(start + 16_384)]))
+    }
+
+    func testFacadeRemoteUntaggedSeekUsesFastWindowAndMatchesReference() async throws {
+        let fixture = "pair_a_no_lame_header.mp3"
+        let reference = try decodeReferenceFixture(fixture)
+        let server = try LocalTestServer()
+        defer { server.stop() }
+        let player = DabPlayer(
+            configuration: DabPlayerConfiguration(
+                startupBufferDuration: 0.02,
+                targetBufferDuration: 1.0,
+                outputSampleRate: 44_100,
+                retryPolicy: RetryPolicy(maxRetries: 0, initialDelay: 0, maxDelay: 0)
+            ),
+            mode: .manualRendering
+        )
+        let engine = try XCTUnwrap(player.engine)
+        let resolver = ResolverRecorder()
+        let url = server.url(for: fixture)
+        player.play(AudioEntry(id: "untagged-seek", resolver: { reason in
+            resolver.record(reason)
+            return .remote(url: url, headers: [:])
+        }))
+        var playing = await waitUntil(timeout: 5.0) {
+            if case .playing(let id) = player.state { return id == "untagged-seek" }
+            return false
+        }
+        XCTAssertTrue(playing)
+        XCTAssertFalse(player.lastCurrentOpenUsedFastSeek)
+        XCTAssertEqual(player.duration, Double(reference.frameCount) / 44_100, accuracy: 0.03)
+        let initialBuffered = await waitUntil(timeout: 5.0) { engine.framesWritten >= 4_096 }
+        XCTAssertTrue(initialBuffered)
+
+        let targetFrame: Int64 = 11_025
+        player.seek(to: Double(targetFrame) / 44_100)
+        XCTAssertEqual(player.state, .buffering(entryID: "untagged-seek"))
+        playing = await waitUntil(timeout: 5.0) {
+            if case .playing(let id) = player.state { return id == "untagged-seek" }
+            return false
+        }
+        XCTAssertTrue(playing)
+        XCTAssertTrue(player.lastCurrentOpenUsedFastSeek)
+        XCTAssertEqual(player.duration, Double(reference.frameCount) / 44_100, accuracy: 0.03)
+
+        let wanted = 8_192
+        let buffered = await waitUntil(timeout: 5.0) {
+            engine.framesWritten >= UInt64(wanted)
+        }
+        XCTAssertTrue(buffered)
+        let rendered = try renderPCM(player, totalFrames: wanted)
+        let start = Int(targetFrame)
+        XCTAssertEqual(rendered.left, Array(reference.left[start..<(start + wanted)]))
+        XCTAssertEqual(rendered.right, Array(reference.right[start..<(start + wanted)]))
+        XCTAssertEqual(resolver.reasons.count, 1)
+        player.stop(clearQueue: true)
+        XCTAssertEqual(player.state, .stopped)
     }
 
     func testFacadeRemoteMP3SeekUsesFastWindowAndMatchesReference() async throws {

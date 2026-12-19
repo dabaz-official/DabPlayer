@@ -17,6 +17,11 @@ its git tag.
   from an underlying failure when available, including a resolver's
   `LocalizedError.errorDescription`, so hosts can preserve their existing
   user-facing error copy.
+- Seeks and untagged CBR MP3 opening avoid full-stream scans: untagged CBR
+  duration is estimated from the first frame's bitrate and file length, and
+  its seek uses a bounded frame-anchor window plan instead of scanning the
+  compressed stream; invalid or ambiguous untagged streams still fall back to
+  the system seek path.
 - Seeking reuses the active entry's resolved source and byte-range source
   (including its block cache), and retargets the current PCM ring on the
   running audio graph instead of stopping and rebuilding `AVAudioEngine`. A

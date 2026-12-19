@@ -141,7 +141,8 @@ final class PlaybackProducer: @unchecked Sendable {
                    let plan = try makeWindowedSeekPlan(
                        source: byteSource,
                        targetOutputFrame: seekFrame
-                   ) {
+                   ),
+                   !(configuration.assumeEncoderDelay && plan.headerPrefix.isEmpty) {
                     let windowSource = WindowedByteSource(
                         base: byteSource,
                         startOffset: plan.anchorByteOffset,
@@ -165,7 +166,11 @@ final class PlaybackProducer: @unchecked Sendable {
                         effectiveStartFrame = seekFrame
                         pendingInitialStartTime = nil
                     }
-                    maxOutputFrames = max(0, plan.totalTrimmedFrames - effectiveStartFrame)
+                    if plan.headerPrefix.isEmpty {
+                        maxOutputFrames = nil
+                    } else {
+                        maxOutputFrames = max(0, plan.totalTrimmedFrames - effectiveStartFrame)
+                    }
                 } else {
                     let fullDecoder = try PCMDecoder(source: byteSource)
                     let decoderInfo = try fullDecoder.configure(sampleRate: sampleRate)

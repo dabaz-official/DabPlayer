@@ -181,6 +181,20 @@ final class PCMDecoder {
             return PCMDecoderInfo(duration: 0, isSeekable: isSeekableStorage)
         }
 
+        if isSeekableStorage,
+           let mp3Info = try? MP3SeekPlanner.probe(context.source),
+           mp3Info.tagKind == nil,
+           let timeline = MP3SeekPlanner.untaggedCBRTimeline(
+               source: context.source,
+               info: mp3Info,
+               outputSampleRate: sampleRate
+           ) {
+            return PCMDecoderInfo(
+                duration: timeline.duration,
+                isSeekable: isSeekableStorage
+            )
+        }
+
         var lengthFrames: Int64 = 0
         var lengthSize = UInt32(MemoryLayout<Int64>.size)
         let lengthStatus = ExtAudioFileGetProperty(

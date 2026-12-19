@@ -115,6 +115,39 @@ enum MP3SeekPlanner {
     private static let maxLeadFrames: Int64 = 8
     private static let maxLocateAttempts = 16
 
+    /// Estimated timeline for a CBR MP3 with no Xing/Info tag. The estimate
+    /// uses the first frame's bitrate and the remaining file size, avoiding a
+    /// full-stream AudioToolbox scan for duration.
+    static func untaggedCBRTimeline(
+        source: any ByteSource,
+        info: MP3StreamInfo,
+        outputSampleRate: Double
+    ) -> (duration: TimeInterval, totalOutputFrames: Int64, totalFrames: Int64)? {
+        guard info.tagKind == nil,
+              info.bitrate > 0,
+              info.sampleRate > 0,
+              info.frameSamples > 0,
+              let outputRate = integerRate(outputSampleRate),
+              source.size > info.audioStartByte
+        else {
+            return nil
+        }
+        let frameSamples = Int64(info.frameSamples)
+        let sourceRate = Int64(info.sampleRate)
+        let averageFrameBytes = Double(frameSamples * Int64(info.bitrate)) / Double(8 * sourceRate)
+        guard averageFrameBytes > 0 else { return nil }
+        let audioBytes = Double(source.size - info.audioStartByte)
+        let totalFrames = max(0, Int64((audioBytes / averageFrameBytes).rounded()))
+        guard totalFrames > 0 else { return nil }
+        let totalSourceSamples = totalFrames * frameSamples
+        let duration = Double(totalSourceSamples) / Double(sourceRate)
+        let totalOutputFrames = Int64(
+            (Double(totalSourceSamples) * Double(outputRate) / Double(sourceRate)).rounded()
+        )
+        guard totalOutputFrames > 0 else { return nil }
+        return (duration, totalOutputFrames, totalFrames)
+    }
+
     static func makePlan(
         source: any ByteSource,
         targetOutputFrame: Int64,
@@ -125,6 +158,26 @@ enum MP3SeekPlanner {
               let info = try probe(source)
         else {
             return nil
+        }
+        if info.tagKind == nil {
+            guard let timeline = untaggedCBRTimeline(
+                source: source,
+                info: info,
+                outputSampleRate: outputSampleRate
+            ), targetOutputFrame <= timeline.totalOutputFrames else {
+                return nil
+            }
+            return try makeCBRPlan(
+                source: source,
+                info: info,
+                delay: 0,
+                padding: 0,
+                totalFrames: timeline.totalFrames,
+                targetOutputFrame: targetOutputFrame,
+                outputRate: outputRate,
+                totalTrimmedOutputFrames: timeline.totalOutputFrames,
+                duration: timeline.duration
+            )
         }
         guard let tagKind = info.tagKind, tagKind == "Info" || tagKind == "Xing",
               let delay = info.encoderDelay,
@@ -311,6 +364,21 @@ enum MP3SeekPlanner {
         totalTrimmedOutputFrames: Int64,
         duration: TimeInterval
     ) -> MP3SeekPlan? {
+        if info.tagKind == nil {
+            // Untagged CBR windows start directly on an audio frame; there is
+            // no synthetic Info frame to prepend.
+            return MP3SeekPlan(
+                anchorByteOffset: anchorByteOffset,
+                anchorFrameIndex: anchorFrameIndex,
+                discardFrames: discardFrames,
+                duration: duration,
+                totalTrimmedFrames: totalTrimmedOutputFrames,
+                frameSamples: info.frameSamples,
+                bitrate: info.bitrate,
+                sampleRate: info.sampleRate,
+                headerPrefix: Data()
+            )
+        }
         guard let firstFrame = info.firstFrameData,
               let framesFieldOffset = info.framesFieldOffset,
               let lameOffset = info.lameOffset
