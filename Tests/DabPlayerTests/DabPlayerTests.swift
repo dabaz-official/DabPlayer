@@ -386,49 +386,63 @@ final class DabPlayerTests: XCTestCase {
     }
 
     func testPlayFromStartTimeBeginsAtRequestedOffset() async throws {
-        let fixtureName = "pair_a_lame.mp3"
-        let expected = try decodeReferenceFixture(fixtureName)
-        let player = DabPlayer(configuration: manualConfiguration(), mode: .manualRendering)
-        let recorder = EventRecorder()
-        player.delegate = recorder
-        let engine = try XCTUnwrap(player.engine)
-        let startTime = 0.25
+        for fixtureName in ["pair_a_lame.mp3", "pair_a.m4a", "pair_a.flac"] {
+            let expected = try decodeReferenceFixture(fixtureName)
+            let player = DabPlayer(configuration: manualConfiguration(), mode: .manualRendering)
+            let recorder = EventRecorder()
+            player.delegate = recorder
+            let engine = try XCTUnwrap(player.engine)
+            let resolverRecorder = ResolverRecorder()
+            let startTime = 0.25
+            let fixtureURL = TestFixtures.url(fixtureName)
 
-        player.play(
-            AudioEntry(id: "from", source: .file(url: TestFixtures.url(fixtureName))),
-            from: startTime
-        )
-        XCTAssertEqual(player.state, .loading(entryID: "from"))
+            player.play(
+                AudioEntry(id: "from", resolver: { reason in
+                    resolverRecorder.record(reason)
+                    return .file(url: fixtureURL)
+                }),
+                from: startTime
+            )
+            XCTAssertEqual(player.state, .loading(entryID: "from"))
 
-        let playing = await waitUntil {
-            if case .playing(let id) = player.state { return id == "from" }
-            return false
+            let playing = await waitUntil {
+                if case .playing(let id) = player.state { return id == "from" }
+                return false
+            }
+            XCTAssertTrue(playing, fixtureName)
+            XCTAssertEqual(player.currentTime, startTime, accuracy: 0.02, fixtureName)
+            XCTAssertEqual(resolverRecorder.reasons.count, 1, fixtureName)
+            if case .initialLoad = resolverRecorder.reasons.first {
+                // expected single initial resolve
+            } else {
+                XCTFail("expected one initialLoad resolve for \(fixtureName)")
+            }
+
+            let targetFrame = Int((startTime * 44_100).rounded())
+            let remainingFrames = expected.frameCount - targetFrame
+            let buffered = await waitUntil {
+                engine.framesWritten >= UInt64(remainingFrames)
+            }
+            XCTAssertTrue(buffered, fixtureName)
+
+            let rendered = try render(player, totalFrames: remainingFrames)
+            XCTAssertEqual(
+                maxAbsDiff(rendered.left, Array(expected.left[targetFrame..<expected.frameCount])),
+                0,
+                accuracy: 1e-6,
+                fixtureName
+            )
+            XCTAssertEqual(
+                maxAbsDiff(rendered.right, Array(expected.right[targetFrame..<expected.frameCount])),
+                0,
+                accuracy: 1e-6,
+                fixtureName
+            )
+            let stopped = await waitUntil { player.state == .stopped }
+            XCTAssertTrue(stopped, fixtureName)
+            XCTAssertEqual(recorder.entryChangeIDs, ["from", nil], fixtureName)
+            XCTAssertTrue(recorder.failures.isEmpty, fixtureName)
         }
-        XCTAssertTrue(playing)
-        XCTAssertEqual(player.currentTime, startTime, accuracy: 0.02)
-
-        let targetFrame = Int((startTime * 44_100).rounded())
-        let remainingFrames = expected.frameCount - targetFrame
-        let buffered = await waitUntil {
-            engine.framesWritten >= UInt64(remainingFrames)
-        }
-        XCTAssertTrue(buffered)
-
-        let rendered = try render(player, totalFrames: remainingFrames)
-        XCTAssertEqual(
-            maxAbsDiff(rendered.left, Array(expected.left[targetFrame..<expected.frameCount])),
-            0,
-            accuracy: 1e-6
-        )
-        XCTAssertEqual(
-            maxAbsDiff(rendered.right, Array(expected.right[targetFrame..<expected.frameCount])),
-            0,
-            accuracy: 1e-6
-        )
-        let stopped = await waitUntil { player.state == .stopped }
-        XCTAssertTrue(stopped)
-        XCTAssertEqual(recorder.entryChangeIDs, ["from", nil])
-        XCTAssertTrue(recorder.failures.isEmpty)
     }
 
     func testResolverLocalizedErrorIsPreserved() async throws {

@@ -685,6 +685,7 @@ public final class DabPlayer {
             ring: ring,
             startupFrames: threshold,
             startFrame: startFrame,
+            initialStartTime: pendingInitialStartTime,
             generation: token,
             initialResolveReason: .initialLoad,
             byteSourceFactory: byteSourceFactory
@@ -715,28 +716,16 @@ public final class DabPlayer {
             state.isSeekable = seekable
             if let requested = state.pendingInitialStartTime {
                 state.pendingInitialStartTime = nil
-                managed[eventToken] = state
-                if eventToken == currentToken {
-                    duration = state.duration
-                    isSeekable = state.isSeekable
-                    if state.isSeekable, state.duration > 0 {
-                        let clamped = min(max(requested, 0), state.duration)
-                        if clamped > 0 {
-                            let targetFrame = Int64((clamped * sampleRate).rounded())
-                            startEntry(
-                                state.entry,
-                                startFrame: targetFrame,
-                                baseTime: clamped,
-                                paused: state.pendingPaused,
-                                isSeek: true
-                            )
-                            return
-                        }
+                if state.isSeekable, state.duration > 0 {
+                    let clamped = min(max(requested, 0), state.duration)
+                    if clamped > 0 {
+                        state.seekBaseTime = clamped
+                        state.seekStartFrame = Int64((clamped * sampleRate).rounded())
+                        state.seekSettlePending = true
                     }
                 }
-            } else {
-                managed[eventToken] = state
             }
+            managed[eventToken] = state
             if eventToken == currentToken {
                 duration = state.duration
                 isSeekable = state.isSeekable

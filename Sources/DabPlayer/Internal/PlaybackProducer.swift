@@ -30,6 +30,7 @@ final class PlaybackProducer: @unchecked Sendable {
     private let ring: PCMRingBuffer
     private let startupFrames: Int
     private let startFrame: Int64
+    private let initialStartTime: TimeInterval?
     private let generation: UInt64
     private let initialResolveReason: ResolveReason
     private let byteSourceFactory: ByteSourceFactory?
@@ -42,6 +43,7 @@ final class PlaybackProducer: @unchecked Sendable {
         ring: PCMRingBuffer,
         startupFrames: Int,
         startFrame: Int64,
+        initialStartTime: TimeInterval? = nil,
         generation: UInt64,
         initialResolveReason: ResolveReason,
         byteSourceFactory: ByteSourceFactory? = nil,
@@ -53,6 +55,11 @@ final class PlaybackProducer: @unchecked Sendable {
         self.ring = ring
         self.startupFrames = max(1, startupFrames)
         self.startFrame = max(0, startFrame)
+        if let initialStartTime, initialStartTime.isFinite, initialStartTime > 0 {
+            self.initialStartTime = initialStartTime
+        } else {
+            self.initialStartTime = nil
+        }
         self.generation = generation
         self.initialResolveReason = initialResolveReason
         self.byteSourceFactory = byteSourceFactory
@@ -67,6 +74,8 @@ final class PlaybackProducer: @unchecked Sendable {
         var retryAttempt = 0
         var recoveringAfterRetry = false
         var preferSequentialOnRetry = false
+        var pendingInitialStartTime = initialStartTime
+        var effectiveStartFrame = startFrame
 
         while !Task.isCancelled {
             do {
@@ -80,7 +89,16 @@ final class PlaybackProducer: @unchecked Sendable {
                     preferSequential: preferSequentialOnRetry
                 )
                 preferSequentialOnRetry = !byteSource.isSeekable
-                let resumeFrame = startFrame + framesWritten
+                let resumeFrame = effectiveStartFrame + framesWritten
+                let requestedInitialTime: TimeInterval? = (framesWritten == 0 && effectiveStartFrame == 0)
+                    ? pendingInitialStartTime
+                    : nil
+                let requestedInitialFrame = requestedInitialTime.map {
+                    Int64((max(0, $0) * sampleRate).rounded())
+                }
+                let seekFrame = resumeFrame > 0 ? resumeFrame : (requestedInitialFrame ?? 0)
+                let appliesInitialStart = resumeFrame == 0 && requestedInitialTime != nil
+
                 let decoder: PCMDecoder
                 let openedDuration: TimeInterval
                 let openedSeekable: Bool
@@ -88,11 +106,11 @@ final class PlaybackProducer: @unchecked Sendable {
                 var usedFastSeek = false
                 var maxOutputFrames: Int64?
 
-                if resumeFrame > 0,
+                if seekFrame > 0,
                    byteSource.isSeekable,
                    let plan = try makeWindowedSeekPlan(
                        source: byteSource,
-                       targetOutputFrame: resumeFrame
+                       targetOutputFrame: seekFrame
                    ) {
                     let windowSource = WindowedByteSource(
                         base: byteSource,
@@ -113,15 +131,31 @@ final class PlaybackProducer: @unchecked Sendable {
                     openedSeekable = windowInfo.isSeekable
                     framesToDiscard = plan.discardFrames
                     usedFastSeek = true
-                    maxOutputFrames = max(0, plan.totalTrimmedFrames - startFrame)
+                    if appliesInitialStart {
+                        effectiveStartFrame = seekFrame
+                        pendingInitialStartTime = nil
+                    }
+                    maxOutputFrames = max(0, plan.totalTrimmedFrames - effectiveStartFrame)
                 } else {
                     let fullDecoder = try PCMDecoder(source: byteSource)
                     let decoderInfo = try fullDecoder.configure(sampleRate: sampleRate)
                     // A sequential stream (non-seekable ICY/live response) starts
                     // every connection at stream offset zero. On reconnect its
                     // fresh frames append after any already-buffered ring frames.
-                    var seekTarget = byteSource.isSeekable ? resumeFrame : 0
+                    var appliedStartFrame = resumeFrame
+                    if appliesInitialStart,
+                       let requestedInitialTime,
+                       byteSource.isSeekable,
+                       decoderInfo.isSeekable,
+                       decoderInfo.duration > 0 {
+                        let clamped = min(max(requestedInitialTime, 0), decoderInfo.duration)
+                        appliedStartFrame = Int64((clamped * sampleRate).rounded())
+                    }
+                    var seekTarget = byteSource.isSeekable ? appliedStartFrame : 0
                     var finalDuration = decoderInfo.duration
+                    let outputBaseFrame: Int64 = appliesInitialStart
+                        ? appliedStartFrame
+                        : effectiveStartFrame
 
                     if configuration.assumeEncoderDelay,
                        let mp3Info = try MP3SeekPlanner.probe(byteSource),
@@ -131,10 +165,10 @@ final class PlaybackProducer: @unchecked Sendable {
                             outputSampleRate: sampleRate
                         )
                         if leading > 0 {
-                            if !byteSource.isSeekable || resumeFrame == 0 {
+                            if !byteSource.isSeekable || appliedStartFrame == 0 {
                                 framesToDiscard = leading
                             } else {
-                                seekTarget = resumeFrame + leading
+                                seekTarget = appliedStartFrame + leading
                             }
                             let rawTotalFrames = Int64(
                                 max(0, (decoderInfo.duration * sampleRate).rounded())
@@ -146,7 +180,7 @@ final class PlaybackProducer: @unchecked Sendable {
                                     outputSampleRate: sampleRate
                                 ) {
                                     let effectiveTotal = min(expectedFrames, maxAudibleFrames)
-                                    maxOutputFrames = max(0, effectiveTotal - startFrame)
+                                    maxOutputFrames = max(0, effectiveTotal - outputBaseFrame)
                                     finalDuration = Double(effectiveTotal) / sampleRate
                                 } else {
                                     finalDuration = Double(maxAudibleFrames) / sampleRate
@@ -156,6 +190,10 @@ final class PlaybackProducer: @unchecked Sendable {
                     }
                     if seekTarget > 0 {
                         try fullDecoder.seek(toFrame: seekTarget)
+                    }
+                    if appliesInitialStart {
+                        effectiveStartFrame = appliedStartFrame
+                        pendingInitialStartTime = nil
                     }
                     decoder = fullDecoder
                     openedDuration = finalDuration
