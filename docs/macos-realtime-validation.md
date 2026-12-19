@@ -188,13 +188,16 @@ soak and no Instruments capture was taken.
 - **iOS physical device and system integration:** `AVAudioSession` interruption
   and route notifications, iOS hardware real-time pacing, and iOS device
   render-callback behavior remain unvalidated.
-- **Other hardware routes and failures:** USB/headphone routes, AirPods
-  case-lid disconnection, no-output-device failure after route-change restart
-  retries, incoming call/FaceTime HFP transitions beyond Discord voice chat,
-  multi-route behavior, and AirPlay 2 remain unvalidated. If the engine cannot
-  restart on any route after the bounded retry window, the facade currently
-  has no route-failure error path. Bluetooth call latency varied between runs;
-  no RF interference, codec, or battery/power measurements were taken.
+- **Other hardware routes and failures:** USB/headphone routes, physical
+  AirPods case-lid disconnection, a literal no-output-device macOS unplug
+  scenario, incoming call/FaceTime HFP transitions beyond Discord voice chat,
+  multi-route behavior, and AirPlay 2 remain unvalidated. Restart failure after
+  the bounded retry budget or structural graph rewire is now covered by the
+  default `RouteFailureTests` using an injected start-failure seam: facade
+  transitions to `.failed(.audioOutput)` with message
+  `Audio output route is unavailable` and cancels active rings. Bluetooth call
+  latency varied between runs; no RF interference, codec, or battery/power
+  measurements were taken.
 - **Instruments allocation/retain audit:** the render callback remains
   lock-free and allocation-free by code inspection and the lock-free C ring is
   covered by ThreadSanitizer tests, but a dedicated Instruments Allocations /

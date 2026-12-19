@@ -61,6 +61,13 @@ final class PlaybackEngine: @unchecked Sendable {
     private var shouldBeRunning = false
     private var routeRestartGeneration: UInt64 = 0
 
+    /// Called off the render path when an intended engine restart fails.
+    var onOutputFailure: (@Sendable (String) -> Void)?
+    /// Internal test seams for simulating restart failures without hardware.
+    var routeRestartMaxRetries = 20
+    var routeRestartRetryDelay: TimeInterval = 0.1
+    var testStartFailure: (@Sendable () -> String?)?
+
     init(sampleRate: Double?, mode: PlaybackEngineMode) throws {
         self.isManualRendering = mode == .manualRendering
         let resolvedSampleRate: Double
@@ -244,10 +251,10 @@ final class PlaybackEngine: @unchecked Sendable {
         engine.prepare()
         if wasRunning {
             do {
-                try engine.start()
+                try startHardwareEngine()
                 shouldBeRunning = true
             } catch {
-                shouldBeRunning = false
+                reportOutputFailure("Failed to restart audio output after graph change: \(error)")
             }
         } else {
             shouldBeRunning = false
@@ -256,11 +263,32 @@ final class PlaybackEngine: @unchecked Sendable {
 
     func start() throws {
         do {
-            try engine.start()
+            try startHardwareEngine()
             shouldBeRunning = true
         } catch {
             throw PlaybackEngineError.engineStartFailed(String(describing: error))
         }
+    }
+
+    private func startHardwareEngine() throws {
+        if let testStartFailure, let message = testStartFailure() {
+            throw NSError(
+                domain: "DabPlayerTest",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: message]
+            )
+        }
+        try engine.start()
+    }
+
+    private func reportOutputFailure(_ description: String) {
+        shouldBeRunning = false
+        routeRestartGeneration &+= 1
+        onOutputFailure?(description)
+    }
+
+    func simulateConfigurationChangeForTesting() {
+        handleConfigurationChange()
     }
 
     func pause() {
@@ -291,7 +319,9 @@ final class PlaybackEngine: @unchecked Sendable {
     }
 
     private func attemptRouteRestart(generation: UInt64, attempt: Int) {
-        let delay: TimeInterval = attempt == 0 ? 0.05 : 0.1
+        let delay: TimeInterval = attempt == 0
+            ? min(0.05, routeRestartRetryDelay)
+            : routeRestartRetryDelay
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self,
                   self.shouldBeRunning,
@@ -303,10 +333,14 @@ final class PlaybackEngine: @unchecked Sendable {
             }
             self.engine.prepare()
             do {
-                try self.engine.start()
+                try self.startHardwareEngine()
             } catch {
-                if attempt < 20 {
+                if attempt < self.routeRestartMaxRetries {
                     self.attemptRouteRestart(generation: generation, attempt: attempt + 1)
+                } else {
+                    self.reportOutputFailure(
+                        "Failed to restart audio output after route change: \(error)"
+                    )
                 }
             }
         }
@@ -365,7 +399,8 @@ final class PlaybackEngine: @unchecked Sendable {
             return
         }
 
-        let wasRunning = engine.isRunning
+        routeRestartGeneration &+= 1
+        let wasRunning = engine.isRunning || shouldBeRunning
         if wasRunning {
             engine.stop()
         }
@@ -381,7 +416,16 @@ final class PlaybackEngine: @unchecked Sendable {
         engine.mainMixerNode.outputVolume = volumeStorage
         engine.prepare()
         if wasRunning {
-            try? engine.start()
+            do {
+                try startHardwareEngine()
+                shouldBeRunning = true
+            } catch {
+                reportOutputFailure(
+                    "Failed to restart audio output after custom effect change: \(error)"
+                )
+            }
+        } else {
+            shouldBeRunning = false
         }
     }
 

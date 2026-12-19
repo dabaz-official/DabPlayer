@@ -163,6 +163,12 @@ public protocol DabPlayerDelegate: AnyObject {
   then becomes `.stopped`.
 - A recoverable stream failure stays in `.buffering` while retry policy runs.
   `.failed` is terminal until the host calls a transport command again.
+- If the audio engine cannot restart after an output configuration change or a
+  structural graph rewire (after its bounded retry budget), the facade cancels
+  the active rings and becomes `.failed(entryID:error:)` with
+  `PlayerError.Code.audioOutput` and message
+  `Audio output route is unavailable`; the host must issue a new transport
+  command to try playback again.
 - `metadata` emits snapshots for the active entry on the main actor: static
   ICY response headers use lowercase keys (`icy-name`, `icy-genre`, `ice-url`,
   ...; `icy-metaint` is excluded) and in-stream fields keep protocol spelling

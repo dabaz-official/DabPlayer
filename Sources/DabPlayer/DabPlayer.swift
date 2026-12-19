@@ -168,6 +168,11 @@ public final class DabPlayer {
         )
         self.engine = engine
         self.sampleRate = engine?.sampleRate ?? configuration.outputSampleRate ?? 44_100
+        engine?.onOutputFailure = { [weak self] description in
+            Task { @MainActor [weak self] in
+                self?.handleOutputFailure(description)
+            }
+        }
     }
 
     deinit {
@@ -998,6 +1003,31 @@ public final class DabPlayer {
         if hadCurrent {
             emit(.currentEntryChanged(entryID: nil))
         }
+    }
+
+    private func handleOutputFailure(_ description: String) {
+        guard let token = currentToken,
+              let active = managed[token],
+              active.didStartEngine,
+              let engine,
+              !engine.engine.isRunning
+        else {
+            return
+        }
+        switch state {
+        case .playing, .buffering:
+            break
+        default:
+            return
+        }
+        handleFailure(
+            PlayerError(
+                code: .audioOutput,
+                message: "Audio output route is unavailable",
+                underlyingDescription: description
+            ),
+            failedEntryID: active.entry.id
+        )
     }
 
     private func handleFailure(_ error: PlayerError, failedEntryID: String? = nil) {
