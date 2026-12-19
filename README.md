@@ -175,3 +175,11 @@ hardware validation.
 [AudioStreaming](https://github.com/dimitris-c/AudioStreaming) (MIT) was
 reviewed as a reference for feature scope and behavior. DabPlayer is an
 independent implementation and does not include AudioStreaming source code.
+
+## License
+
+MIT License. See [LICENSE](LICENSE).
+
+## Author and contributors
+
+Authored and maintained by [dabaz-official](https://github.com/dabaz-official), who is also the sole contributor.

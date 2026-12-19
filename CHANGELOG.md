@@ -31,8 +31,8 @@ macOS 13+).
   observation with host-owned session policy.
 - Public API doc comments, host integration guide, v1.0 versioning policy,
   Producer retry/cancellation boundary coverage, fixed-length HTTP Range fault
-  integration coverage, and offline local verification via
-  `./Scripts/verify.sh build test tsan ios`.
+  integration coverage, MIT license and author/contributor metadata, and
+  offline local verification via `./Scripts/verify.sh build test tsan ios`.
 
 ### Verification baseline
 
