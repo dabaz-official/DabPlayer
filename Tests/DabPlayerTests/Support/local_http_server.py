@@ -18,7 +18,7 @@ import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 CONTENT_TYPES = {
     ".mp3": "audio/mpeg",
@@ -30,6 +30,20 @@ CONTENT_TYPES = {
 }
 
 CHUNK_SIZE = 16 * 1024
+
+ICY_STATIC_HEADERS = (
+    ("icy-name", "DabPlayer Test Radio"),
+    ("icy-genre", "Synthwave"),
+    ("icy-br", "128"),
+    ("ice-url", "http://example.test/radio"),
+)
+
+ICY_TITLES = (
+    ("Artist One - Song One", "http://example.test/song-one"),
+    ("Artist Two - Song Two", "http://example.test/song-two"),
+    ("Artist Three - O'Reilly", "http://example.test/song-three"),
+    ("Artist Four - 你好", "http://example.test/song-four"),
+)
 
 
 class FixtureServer(ThreadingHTTPServer):
@@ -102,6 +116,10 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
         if path is None:
             self._send_simple(HTTPStatus.NOT_FOUND, b"not found")
             return
+        query = parse_qs(urlsplit(self.path).query)
+        if query.get("icy", ["0"])[0] == "1":
+            self._handle_icy(path, query, send_body=send_body)
+            return
 
         size = path.stat().st_size
         range_header = self.headers.get("Range")
@@ -165,6 +183,53 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
                     delay = target_elapsed - (time.monotonic() - started)
                     if delay > 0:
                         time.sleep(delay)
+
+    def _handle_icy(self, path: Path, query: dict, *, send_body: bool) -> None:
+        try:
+            metaint = int(query.get("metaint", ["2048"])[0])
+        except ValueError:
+            metaint = 2048
+        if metaint <= 0:
+            metaint = 2048
+
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "audio/mpeg")
+        self.send_header("Cache-Control", "no-store")
+        for name, value in ICY_STATIC_HEADERS:
+            self.send_header(name, value)
+        self.send_header("icy-metaint", str(metaint))
+        self.send_header("Connection", "close")
+        self.close_connection = True
+        self.end_headers()
+
+        if not send_body:
+            self._log_access(self.headers.get("Range"), HTTPStatus.OK, 0)
+            return
+
+        data = path.read_bytes()
+        self._log_access(self.headers.get("Range"), HTTPStatus.OK, len(data))
+        position = 0
+        block_index = 0
+        try:
+            while position < len(data):
+                take = min(metaint, len(data) - position)
+                chunk = data[position:position + take]
+                position += take
+                self.wfile.write(chunk)
+                self.wfile.flush()
+                if take == metaint:
+                    title, url = ICY_TITLES[block_index % len(ICY_TITLES)]
+                    block_index += 1
+                    text = f"StreamTitle='{title}';StreamUrl='{url}';".encode("utf-8")
+                    units = max(1, (len(text) + 15) // 16)
+                    if units > 255:
+                        units = 255
+                        text = text[: units * 16]
+                    padded = text.ljust(units * 16, b"\x00")
+                    self.wfile.write(bytes([units]) + padded)
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            return
 
     def _send_simple(self, status: HTTPStatus, body: bytes) -> None:
         self.send_response(status)

@@ -8,6 +8,7 @@ enum PipelineEvent: Sendable {
     case resumed
     case failed(PlayerError)
     case finished(totalFrames: Int64)
+    case metadata([String: String])
 }
 
 private struct PlaybackFailure: Error, Sendable {
@@ -73,6 +74,7 @@ final class PlaybackProducer: @unchecked Sendable {
                 var maxOutputFrames: Int64?
 
                 if resumeFrame > 0,
+                   byteSource.isSeekable,
                    let plan = try MP3SeekPlanner.makePlan(
                        source: byteSource,
                        targetOutputFrame: resumeFrame,
@@ -119,20 +121,31 @@ final class PlaybackProducer: @unchecked Sendable {
                             let rawTotalFrames = Int64(
                                 max(0, (decoderInfo.duration * sampleRate).rounded())
                             )
-                            let maxAudibleFrames = max(0, rawTotalFrames - leading)
-                            if let expectedFrames = MP3TrimAssumptionPolicy.expectedOutputFrames(
-                                duration: entry.expectedDuration,
-                                outputSampleRate: sampleRate
-                            ) {
-                                let effectiveTotal = min(expectedFrames, maxAudibleFrames)
-                                maxOutputFrames = max(0, effectiveTotal - startFrame)
-                                finalDuration = Double(effectiveTotal) / sampleRate
-                            } else {
-                                finalDuration = Double(maxAudibleFrames) / sampleRate
+                            if rawTotalFrames > 0 {
+                                let maxAudibleFrames = max(0, rawTotalFrames - leading)
+                                if let expectedFrames = MP3TrimAssumptionPolicy.expectedOutputFrames(
+                                    duration: entry.expectedDuration,
+                                    outputSampleRate: sampleRate
+                                ) {
+                                    let effectiveTotal = min(expectedFrames, maxAudibleFrames)
+                                    maxOutputFrames = max(0, effectiveTotal - startFrame)
+                                    finalDuration = Double(effectiveTotal) / sampleRate
+                                } else {
+                                    finalDuration = Double(maxAudibleFrames) / sampleRate
+                                }
                             }
                         }
                     }
                     if seekTarget > 0 {
+                        guard byteSource.isSeekable else {
+                            throw PlaybackFailure(
+                                playerError: PlayerError(
+                                    code: .network,
+                                    message: "Live stream cannot resume at the previous position"
+                                ),
+                                retryable: false
+                            )
+                        }
                         try fullDecoder.seek(toFrame: seekTarget)
                     }
                     decoder = fullDecoder
@@ -150,6 +163,7 @@ final class PlaybackProducer: @unchecked Sendable {
                         generation
                     )
                 }
+                await emitMetadata(from: byteSource, generation: generation)
 
                 let chunkFrames = 4_096
                 var leftBuffer = [Float](repeating: 0, count: chunkFrames)
@@ -166,6 +180,7 @@ final class PlaybackProducer: @unchecked Sendable {
                         }
                     }
                     if Task.isCancelled { return }
+                    await emitMetadata(from: byteSource, generation: generation)
                     if framesRead == 0 {
                         ring.markSourceEnded()
                         if !didBecomeReady {
@@ -324,7 +339,7 @@ final class PlaybackProducer: @unchecked Sendable {
                         retryable: false
                     )
                 }
-                return try HTTPRangeByteSource(url: url, headers: headers)
+                return try HTTPRemoteByteSourceFactory.make(url: url, headers: headers)
             case .file(let url):
                 return try FileByteSource(url: url)
             }
@@ -439,5 +454,11 @@ final class PlaybackProducer: @unchecked Sendable {
         let exponent = max(0, attempt - 1)
         let raw = policy.initialDelay * pow(2.0, Double(exponent))
         return min(policy.maxDelay, max(0, raw))
+    }
+
+    private func emitMetadata(from source: any ByteSource, generation: UInt64) async {
+        for fields in source.drainMetadataEvents() {
+            await onEvent(.metadata(fields), generation)
+        }
     }
 }

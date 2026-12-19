@@ -1,6 +1,7 @@
 # MP3 Compatibility Follow-ups
 
-- **Status:** in progress
+- **Status:** implemented for the documented scope (fixture/local-HTTP
+  verification; live network and device limits below)
 - **Date:** 2026-12-19
 - **Scope:** opt-in `assumeEncoderDelay` policy, VBR/resampled MP3 seek, and
   ICY metadata follow-ups
@@ -152,4 +153,117 @@ New `MP3AssumptionTrimTests` (6 tests) cover:
 
 ## 3. ICY metadata
 
-Follow-up in progress (see `known-limitations.local.md` for current constraints).
+### Contract
+
+- Remote HTTP(S) entries add `Icy-MetaData: 1` to requests unless the host
+  already supplied an `Icy-MetaData` header (matched case-insensitively). Host
+  headers continue to be sent on every request.
+- A HEAD response with status 200 and either `icy-metaint` or no
+  `Content-Length` opens a non-seekable sequential HTTP streaming source. Fixed
+  responses with a valid `Content-Length` and no `icy-metaint` keep the
+  existing range-addressable block source and seek behavior.
+- When `icy-metaint: N` is present, after every `N` audio bytes the stream
+  carries one length byte in 16-byte units followed by that many metadata
+  bytes. A zero length byte means no metadata change. Framing bytes are
+  removed before AudioToolbox; logical audio bytes are preserved exactly.
+- Response headers whose lowercase name starts with `icy-` or `ice-` are
+  exposed as an initial metadata snapshot, with lowercase keys and trimmed
+  values. `icy-metaint` is framing and is excluded.
+- Nonzero in-stream metadata blocks contain semicolon-separated
+  `Key='value'` pairs (single or double quotes, backslash escapes, UTF-8 with
+  ISO-8859-1 fallback, trailing NUL padding). Field keys keep their protocol
+  spelling, for example `StreamTitle` and `StreamUrl`. Each parsed block merges
+  its fields into the snapshot; absent fields retain their previous values,
+  and duplicate snapshots are not emitted.
+- `PlayerEvent.metadata(snapshot)` is delivered on the main actor in source
+  order. Metadata parsed while a newly started entry opens/decodes is buffered
+  and emitted after `currentEntryChanged`/state change when the entry becomes
+  active. Metadata for a preloaded next entry is buffered until that entry is
+  audible, so the host never receives next-entry metadata while the previous
+  entry is still current.
+- Sequential streams report unknown length: `duration == 0`, `isSeekable ==
+  false`, `bufferedTime == nil`, and `seek(to:)` is a no-op. They cannot resume
+  at a previous position after a retry once decoding has written frames; such a
+  retry fails with a non-retryable network error instead of restarting from the
+  middle of the stream.
+- The streaming source bounds buffered HTTP body plus decoded logical bytes at
+  512 KiB, suspends the URL session data task when exceeded, and resumes it
+  after the decoder drains below half the cap. Recent logical bytes are
+  retained for a 256 KiB lookback window; a decoder request behind that window
+  fails as a network error.
+
+### Implementation
+
+- `ICYMetadataParser` normalizes response ICY fields and parses metadata blocks;
+  `ICYStreamDemuxer` is an incremental state machine that separates logical
+  audio bytes from interleaved metadata blocks across arbitrary chunk splits.
+- `ICYStreamingByteSource` uses a `URLSessionDataDelegate` streaming GET,
+  exposes the demuxed logical bytes through an append-only window, and reports
+  a synthetic huge length to AudioToolbox while answering its tail-size probe
+  immediately with an empty result. It is marked non-seekable and belongs to
+  the `ByteSource` protocol, which now reports `isSeekable` and provides
+  `drainMetadataEvents()`.
+- `HTTPRemoteByteSourceFactory` performs the HEAD selection once and reuses the
+  response as the preflight for `HTTPRangeByteSource` on the fixed-length path,
+  avoiding an extra HEAD for ordinary remote files.
+- `PCMDecoder` starts with the source's seekability and reports duration `0`
+  for non-seekable streaming sources rather than deriving a bogus length from
+  the synthetic size. Fixed files still use the native-frame-to-output-rate
+  duration scaling.
+- `PlaybackProducer` drains metadata snapshots from the source after opening
+  and after each decode read, forwarding them as `PipelineEvent.metadata` for
+  the producer generation. `DabPlayer` buffers per-token pending snapshots (up
+  to 128) and flushes them at startup or audible preload switch. The producer
+  skips the MP3 byte-range seek planner for non-seekable sources.
+- `Tests/DabPlayerTests/Support/local_http_server.py` adds a test-only
+  `?icy=1&metaint=N` mode that responds without `Content-Length`, sends static
+  ICY headers, and streams a fixture with metadata blocks every `N` audio
+  bytes.
+
+### Verification
+
+New `ICYMetadataTests` (4 tests) cover:
+
+- header normalization/filtering and metadata-block parsing with unescaped
+  apostrophes, UTF-8, Latin-1 fallback, escaped quotes, and NUL padding;
+- incremental demuxing across uneven chunks, including a zero-length metadata
+  block, reconstructing exact audio bytes and metadata blocks;
+- factory selection over local HTTP to `ICYStreamingByteSource` (non-seekable,
+  tail probe empty), sequential reads reproducing the fixture byte-for-byte,
+  and snapshots containing the static headers plus four stream titles/URLs;
+- facade manual rendering of a local ICY stream: `isSeekable == false`,
+  `duration == 0`, `seek(to:)` no-op, metadata snapshots emitted in order after
+  `currentEntryChanged`, exact PCM equality with the full 44.1 kHz reference,
+  normal completion, and no failures.
+
+The existing remote resolver/streaming and decoder Range tests still pass
+through the fixed-length factory path, and the full suite has 50 tests.
+
+### Limits
+
+- No live network Icecast/Shoutcast station test was possible; verification
+  uses the local streaming server (standard HTTP/1.x 200 with ICY headers, no
+  `Content-Length`, connection-close body). Legacy `ICY 200 OK` status lines,
+  redirect/auth edge cases, chunked transfer quirks, TLS/network stalls, and
+  long-running live playback are unverified.
+- Detection relies on the HEAD response. A server that hides `icy-metaint` from
+  HEAD, or reports a `Content-Length` without `icy-metaint` there while
+  interleaving metadata on GET, falls into the fixed-length path and is not
+  supported. Servers rejecting HEAD keep the existing range-probe fallback,
+  which is not live-stream aware.
+- ICY metadata is the de facto `Key='value'` text form; richer metadata
+  containers, artwork, multiple same-name fields, and non-HTTP transports are
+  out of scope. Block parsing is bounded by the protocol's 255 × 16-byte block
+  size.
+- Snapshot merging retains fields absent from later blocks; a stream that omits
+  `StreamUrl` after previously sending it will keep the old URL in the
+  snapshot even if the title changes.
+- Live/sequential streams are non-seekable with unknown duration. Retry cannot
+  resume after decoding frames; gapless preload and `loopMode == .one` still
+  open the next stream ahead of time and may hold an extra live HTTP connection
+  while the current entry plays. Pause applies backpressure only once buffering
+  reaches the 512 KiB cap, and a suspended streaming connection remains open
+  until the entry is replaced/stopped or the source is released.
+- The streaming source's retry/cancellation path is tested only by normal
+  finite completion; network interruption mid-stream and cancellation promptness
+  with stalled sockets are not fault-injection tested.

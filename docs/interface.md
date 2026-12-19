@@ -2,11 +2,11 @@
 
 > **Status:** Phase 3 implementation draft. The single-entry core, preloaded
 > gapless linear queue transitions, bounded byte-range MP3 seek (CBR/VBR,
-> matching-rate and resampled output), built-in
-> parametric equalizer, custom effect units, mixed-output audio tap, and iOS
-> interruption/route-change coordinator are implemented; device-level
-> real-time validation and the remaining questions below are follow-ups. Exact
-> Swift spelling and defaults may change.
+> matching-rate and resampled output), sequential ICY HTTP streaming with
+> metadata events, built-in parametric equalizer, custom effect units,
+> mixed-output audio tap, and iOS interruption/route-change coordinator are
+> implemented; device-level real-time validation and the remaining questions
+> below are follow-ups. Exact Swift spelling and defaults may change.
 
 ## Design rules
 
@@ -55,6 +55,11 @@ public struct AudioEntry: Identifiable, Sendable {
 Rules:
 
 - Either `source` or `resolver` must be present.
+- `AudioSource.remote` headers are sent on every request; the player adds
+  `Icy-MetaData: 1` unless the host supplied that header. A HEAD response with
+  `icy-metaint` or no `Content-Length` opens a non-seekable sequential stream
+  (stripping ICY metadata blocks and exposing `metadata` snapshots); fixed
+  responses keep the range-addressable block cache.
 - `expectedDuration` is ignored for streams that already carry container/LAME
   trim metadata; when finite and positive it lets the opt-in
   `assumeEncoderDelay` policy derive untagged MP3 trailing padding.
@@ -153,6 +158,13 @@ public protocol DabPlayerDelegate: AnyObject {
   then becomes `.stopped`.
 - A recoverable stream failure stays in `.buffering` while retry policy runs.
   `.failed` is terminal until the host calls a transport command again.
+- `metadata` emits snapshots for the active entry on the main actor: static
+  ICY response headers use lowercase keys (`icy-name`, `icy-genre`, `ice-url`,
+  ...; `icy-metaint` is excluded) and in-stream fields keep protocol spelling
+  (`StreamTitle`, `StreamUrl`). Snapshot changes are emitted in order after the
+  entry becomes current; metadata for a preloaded next entry is buffered until
+  that entry is audible. Sequential ICY streams report `duration == 0`,
+  `isSeekable == false`, and `bufferedTime == nil`; `seek(to:)` is a no-op.
 
 ## Queue and auto-advance
 
@@ -370,7 +382,8 @@ public final class DabAudioSessionCoordinator {
 - **Now Playing and remote commands:** bridge `currentEntryChanged`, state,
   progress, and host metadata to MediaPlayer; remote commands call the facade.
 - **Catalog and metadata:** map host models to `AudioEntry` ids and resolve
-  audio URLs; library events contain entry ids, not host song objects.
+  audio URLs; library events contain entry ids and generic ICY metadata
+  snapshots, not host song objects.
 - **Queue policy:** Source queue, manual Queue, Continue Playing, History, and
   persistence remain in the host.
 - **Effects:** Phase 3 provides built-in parametric EQ bands, host-provided
@@ -425,7 +438,10 @@ Still open for later phases:
   current handle on its progress tick; output frames are sample-exact at the
   boundary, but event timestamp tolerance on a live device remains to validate.
 - `prefetch` resolve reasons (preloading currently uses the entry
-  source/resolver directly) and ICY `metadata` events are not emitted yet.
+  source/resolver directly); ICY `metadata` events and sequential ICY HTTP
+  streams are implemented as documented below and in
+  [`mp3-compatibility-notes.md`](mp3-compatibility-notes.md), with live-network
+  and device validation still open.
 - `assumeEncoderDelay` is implemented for metadata-less MP3 as documented
   above; the VBR/resampled byte-range seek planner is implemented for
   tagged `Xing`/`Info` streams, while metadata-less MP3 and ambiguous VBR

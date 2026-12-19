@@ -19,6 +19,7 @@ private struct ManagedRingState {
     var producerFinished = false
     var totalDecodedFrames: Int64 = 0
     var plannedQueueIndex: Int?
+    var pendingMetadata: [[String: String]] = []
 }
 
 /// Main-actor playback facade. All transport methods issue synchronous
@@ -716,6 +717,28 @@ public final class DabPlayer {
                Int64(managedState.ring.framesRead) >= managedState.totalDecodedFrames {
                 progressTick()
             }
+        case .metadata(let fields):
+            guard var managedState = managed[eventToken] else { return }
+            if eventToken == currentToken,
+               managedState.didEmitEntryChange || managedState.startupReady {
+                emit(.metadata(fields))
+            } else {
+                if managedState.pendingMetadata.count >= 128 {
+                    managedState.pendingMetadata.removeFirst()
+                }
+                managedState.pendingMetadata.append(fields)
+                managed[eventToken] = managedState
+            }
+        }
+    }
+
+    private func flushPendingMetadata(for eventToken: UInt64) {
+        guard let pending = managed[eventToken]?.pendingMetadata, !pending.isEmpty else {
+            return
+        }
+        managed[eventToken]?.pendingMetadata.removeAll(keepingCapacity: true)
+        for fields in pending {
+            emit(.metadata(fields))
         }
     }
 
@@ -732,6 +755,7 @@ public final class DabPlayer {
                 managed[eventToken]?.pendingPaused = false
                 self.state = .paused(entryID: entryID)
                 emit(.stateChanged(self.state))
+                flushPendingMetadata(for: eventToken)
                 if managed[eventToken]?.seekSettlePending == true {
                     managed[eventToken]?.seekSettlePending = false
                     updatePlaybackPosition()
@@ -774,6 +798,9 @@ public final class DabPlayer {
                 emit(.stateChanged(playingState))
             }
             guard currentToken == eventToken else { return }
+            if shouldEmitEntry || managed[eventToken]?.startupReady == true {
+                flushPendingMetadata(for: eventToken)
+            }
             if managed[eventToken]?.seekSettlePending == true {
                 managed[eventToken]?.seekSettlePending = false
                 updatePlaybackPosition()
@@ -895,6 +922,7 @@ public final class DabPlayer {
             emit(.stateChanged(newPlayerState))
         }
         guard currentToken == newToken else { return }
+        flushPendingMetadata(for: newToken)
         startPreloadIfNeeded()
     }
 

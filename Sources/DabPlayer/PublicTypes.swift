@@ -4,7 +4,10 @@ import Foundation
 public enum AudioSource: Sendable, Hashable {
     /// A remote HTTP(S) resource. `headers` are sent with every request,
     /// including range requests, and may contain authorization values that must
-    /// not be logged or exposed in public descriptions.
+    /// not be logged or exposed in public descriptions. The player adds
+    /// `Icy-MetaData: 1` when the host did not provide that header so ICY
+    /// streams can expose metadata events; responses with `icy-metaint` or no
+    /// fixed length are opened as non-seekable sequential streams.
     case remote(url: URL, headers: [String: String])
     /// A local file URL.
     case file(url: URL)
@@ -179,8 +182,14 @@ public enum PlayerEvent: Sendable {
     case progress(PlayerProgress)
     /// The queue finished with `loopMode == .off`; state then becomes stopped.
     case queueEnded
-    /// Optional stream metadata such as ICY fields when available. Phase 1
-    /// does not emit this event yet.
+    /// Stream metadata snapshot for the active entry, such as ICY fields.
+    ///
+    /// Static response headers are lowercased (`icy-name`, `icy-genre`,
+    /// `ice-url`, ...), excluding `icy-metaint` framing. In-stream fields keep
+    /// their protocol spelling (for example `StreamTitle`, `StreamUrl`).
+    /// Changes are merged into the snapshot and emitted in order on the main
+    /// actor after the entry becomes current; metadata parsed for a preloaded
+    /// next entry is buffered until that entry is audible.
     case metadata([String: String])
 }
 

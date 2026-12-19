@@ -125,6 +125,7 @@ final class PCMDecoder {
         self.context = context
         self.fileID = file
         self.extFile = ext
+        self.isSeekableStorage = source.isSeekable
     }
 
     deinit {
@@ -176,7 +177,10 @@ final class PCMDecoder {
             &lengthFrames
         )
         var duration: TimeInterval = 0
-        if lengthStatus == noErr, lengthFrames > 0 {
+        if !isSeekableStorage {
+            // Live/sequential streams have no known fixed length.
+            duration = 0
+        } else if lengthStatus == noErr, lengthFrames > 0 {
             // FileLengthFrames is reported in the file's native sample rate;
             // scale it onto the client output timeline when resampling.
             var outputFrames = lengthFrames

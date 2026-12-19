@@ -2,7 +2,15 @@ import Foundation
 
 protocol ByteSource: AnyObject, Sendable {
     var size: Int64 { get }
+    var isSeekable: Bool { get }
     func read(at offset: Int64, count: Int) throws -> Data
+    /// Drain stream metadata snapshots parsed since the previous call.
+    func drainMetadataEvents() -> [[String: String]]
+}
+
+extension ByteSource {
+    var isSeekable: Bool { true }
+    func drainMetadataEvents() -> [[String: String]] { [] }
 }
 
 enum ByteSourceError: Error, CustomStringConvertible, Sendable {
@@ -15,6 +23,7 @@ enum ByteSourceError: Error, CustomStringConvertible, Sendable {
     case truncatedBody(expected: Int, actual: Int)
     case fileOpenFailed(path: String, code: Int32)
     case fileReadFailed(path: String, code: Int32)
+    case invalidICYMetadata(String)
 
     var description: String {
         switch self {
@@ -31,6 +40,8 @@ enum ByteSourceError: Error, CustomStringConvertible, Sendable {
             return "could not open file \(path) (errno \(code))"
         case .fileReadFailed(let path, let code):
             return "could not read file \(path) (errno \(code))"
+        case .invalidICYMetadata(let message):
+            return "invalid ICY metadata: \(message)"
         }
     }
 }
@@ -131,7 +142,13 @@ final class HTTPRangeByteSource: ByteSource, @unchecked Sendable {
     let size: Int64
     let cacheCapacityBytes: Int
 
-    init(url: URL, headers: [String: String], blockSize: Int = 8_192, maxCachedBlocks: Int = 16) throws {
+    init(
+        url: URL,
+        headers: [String: String],
+        blockSize: Int = 8_192,
+        maxCachedBlocks: Int = 16,
+        preflight: HTTPResponse? = nil
+    ) throws {
         guard blockSize > 0, maxCachedBlocks > 0 else {
             throw ByteSourceError.invalidURL
         }
@@ -142,10 +159,10 @@ final class HTTPRangeByteSource: ByteSource, @unchecked Sendable {
         self.cacheCapacityBytes = blockSize * maxCachedBlocks
 
         let headResponse: HTTPResponse
-        do {
+        if let preflight {
+            headResponse = preflight
+        } else {
             headResponse = try HTTPRangeClient.fetch(url: url, headers: headers, method: "HEAD")
-        } catch {
-            throw error
         }
         var totalSize: Int64?
         if headResponse.statusCode == 200,
@@ -266,6 +283,46 @@ final class HTTPRangeByteSource: ByteSource, @unchecked Sendable {
         payloadRequestsStorage += 1
         lock.unlock()
         return body
+    }
+}
+
+/// Adds `Icy-MetaData: 1` unless the host already supplied that header
+/// (matched case-insensitively).
+func headersRequestingICYMetadata(_ headers: [String: String]) -> [String: String] {
+    if headers.keys.contains(where: { $0.lowercased() == "icy-metadata" }) {
+        return headers
+    }
+    var result = headers
+    result["Icy-MetaData"] = "1"
+    return result
+}
+
+/// Selects between the range-addressable byte source for fixed files and the
+/// sequential ICY-capable streaming source for live/chunked responses.
+enum HTTPRemoteByteSourceFactory {
+    static func make(
+        url: URL,
+        headers: [String: String],
+        blockSize: Int = 8_192,
+        maxCachedBlocks: Int = 16
+    ) throws -> any ByteSource {
+        let icyHeaders = headersRequestingICYMetadata(headers)
+        let headResponse = try HTTPRangeClient.fetch(
+            url: url,
+            headers: icyHeaders,
+            method: "HEAD"
+        )
+        if headResponse.statusCode == 200,
+           (headResponse.header("icy-metaint") != nil || headResponse.header("content-length") == nil) {
+            return try ICYStreamingByteSource(url: url, headers: icyHeaders)
+        }
+        return try HTTPRangeByteSource(
+            url: url,
+            headers: headers,
+            blockSize: blockSize,
+            maxCachedBlocks: maxCachedBlocks,
+            preflight: headResponse
+        )
     }
 }
 

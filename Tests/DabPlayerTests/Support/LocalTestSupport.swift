@@ -73,6 +73,13 @@ final class EventRecorder: DabPlayerDelegate {
             return nil
         }
     }
+
+    var metadataEvents: [[String: String]] {
+        events.compactMap { event in
+            if case .metadata(let fields) = event { return fields }
+            return nil
+        }
+    }
 }
 
 final class ResolverRecorder: @unchecked Sendable {
@@ -195,6 +202,12 @@ final class LocalTestServer: @unchecked Sendable {
 
     func url(for fixtureName: String) -> URL {
         URL(string: "http://127.0.0.1:\(port)/\(fixtureName)")!
+    }
+
+    func url(for fixtureName: String, queryItems: [URLQueryItem]) -> URL {
+        var components = URLComponents(url: url(for: fixtureName), resolvingAgainstBaseURL: false)!
+        components.queryItems = queryItems
+        return components.url!
     }
 
     func stop() {
