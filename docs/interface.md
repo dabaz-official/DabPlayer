@@ -231,7 +231,10 @@ public protocol DabPlayerDelegate: AnyObject {
   capability, and `seek(to:)` is a no-op leaving state/events unchanged when
   unavailable or no entry is active. Seeking during playback transitions
   through `.buffering` and back to `.playing`; seeking while paused settles in
-  `.paused` at the new position. M4A's `moov` sample tables are read by the
+  `.paused` at the new position. Seeking reuses the active entry's resolved
+  source and byte-range cache and retargets the current PCM ring on the
+  running audio graph; stale cached sources fall back to fresh resolution or
+  opening before consuming retry budget. M4A's `moov` sample tables are read by the
   AudioToolbox callback parser through the range-addressable byte source to
   jump directly to byte offsets. The byte-range windowed-decode planner covers
   LAME `Info` CBR and `Xing` VBR MP3 at matching or resampled integer output

@@ -13,6 +13,7 @@ private struct ManagedRingState {
     var seekSettlePending: Bool
     var pendingInitialStartTime: TimeInterval?
     var resolvedSource: AudioSource?
+    var resolvedByteSource: (any ByteSource)?
     var duration: TimeInterval = 0
     var isSeekable = false
     var startupReady = false
@@ -391,7 +392,8 @@ public final class DabPlayer {
             baseTime: clamped,
             paused: wasPaused,
             isSeek: true,
-            cachedSource: current.resolvedSource
+            cachedSource: current.resolvedSource,
+            cachedByteSource: current.resolvedByteSource
         )
     }
 
@@ -495,10 +497,34 @@ public final class DabPlayer {
         return nil
     }
 
+    private func retireRing(_ ring: PCMRingBuffer) {
+        retiredRings.append(ring)
+        // A render callback that already loaded the old current pointer can
+        // finish its current buffer; keeping the recent retirements alive
+        // makes an atomic ring swap safe without stopping the engine.
+        let retained = 8
+        if retiredRings.count > retained {
+            retiredRings.removeFirst(retiredRings.count - retained)
+        }
+    }
+
+    private func retireManagedRingsKeepingEngine() {
+        for (_, state) in managed {
+            state.producerTask?.cancel()
+            retireRing(state.ring)
+        }
+        managed.removeAll(keepingCapacity: true)
+        currentToken = nil
+        nextToken = nil
+        nextPlannedIndex = nil
+        completionHandled = false
+        engine?.setNextRing(nil)
+    }
+
     private func resetManagedSessionForNewEntry() {
         for (_, state) in managed {
             state.producerTask?.cancel()
-            retiredRings.append(state.ring)
+            retireRing(state.ring)
         }
         managed.removeAll(keepingCapacity: true)
         currentToken = nil
@@ -526,7 +552,7 @@ public final class DabPlayer {
         if let token = nextToken {
             if let state = managed.removeValue(forKey: token) {
                 state.producerTask?.cancel()
-                retiredRings.append(state.ring)
+                retireRing(state.ring)
             }
         }
         nextToken = nil
@@ -610,9 +636,15 @@ public final class DabPlayer {
         paused: Bool,
         isSeek: Bool,
         pendingInitialStartTime: TimeInterval? = nil,
-        cachedSource: AudioSource? = nil
+        cachedSource: AudioSource? = nil,
+        cachedByteSource: (any ByteSource)? = nil
     ) {
-        resetManagedSessionForNewEntry()
+        let canRetargetRing = isSeek && (engine?.hasActiveSourceNode == true)
+        if canRetargetRing {
+            retireManagedRingsKeepingEngine()
+        } else {
+            resetManagedSessionForNewEntry()
+        }
 
         if !isSeek {
             currentTime = baseTime
@@ -650,7 +682,15 @@ public final class DabPlayer {
             return
         }
         do {
-            try engine.activate(ring: ring)
+            if canRetargetRing {
+                engine.retargetCurrentRing(ring)
+            } else {
+                try engine.activate(ring: ring)
+                // Activate replaced the source node and reset the router
+                // current; old rings are no longer reachable from the render
+                // callback because the engine was stopped.
+                retiredRings.removeAll(keepingCapacity: true)
+            }
         } catch {
             handleFailure(
                 PlayerError(
@@ -662,9 +702,6 @@ public final class DabPlayer {
             )
             return
         }
-        // Activate replaced the source node and reset the router current; old
-        // rings are no longer reachable from the render callback.
-        retiredRings.removeAll(keepingCapacity: true)
 
         let token = allocateToken()
         let capacity = ring.capacityFrames
@@ -692,7 +729,8 @@ public final class DabPlayer {
             generation: token,
             initialResolveReason: .initialLoad,
             byteSourceFactory: byteSourceFactory,
-            initialSource: cachedSource
+            initialSource: cachedSource,
+            initialByteSource: cachedByteSource
         ) { [weak self] event, eventToken in
             await self?.handle(event: event, generation: eventToken)
         }
@@ -714,11 +752,18 @@ public final class DabPlayer {
     private func handle(event: PipelineEvent, generation eventToken: UInt64) {
         guard managed[eventToken] != nil else { return }
         switch event {
-        case .opened(let openedDuration, let seekable, let fastSeekUsed, let source):
+        case .opened(
+            let openedDuration,
+            let seekable,
+            let fastSeekUsed,
+            let source,
+            let byteSource
+        ):
             guard var state = managed[eventToken] else { return }
             state.duration = max(0, openedDuration)
             state.isSeekable = seekable
             state.resolvedSource = source
+            state.resolvedByteSource = byteSource
             if let requested = state.pendingInitialStartTime {
                 state.pendingInitialStartTime = nil
                 if state.isSeekable, state.duration > 0 {
@@ -775,7 +820,7 @@ public final class DabPlayer {
                 } else {
                     if let removed = managed.removeValue(forKey: eventToken) {
                         removed.producerTask?.cancel()
-                        retiredRings.append(removed.ring)
+                        retireRing(removed.ring)
                     }
                     nextToken = nil
                     nextPlannedIndex = nil
@@ -847,7 +892,7 @@ public final class DabPlayer {
                 return
             }
             do {
-                try engine.start()
+                try engine.startIfNeeded()
             } catch {
                 handleFailure(PlayerError(
                     code: .audioOutput,

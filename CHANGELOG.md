@@ -17,6 +17,11 @@ its git tag.
   from an underlying failure when available, including a resolver's
   `LocalizedError.errorDescription`, so hosts can preserve their existing
   user-facing error copy.
+- Seeking reuses the active entry's resolved source and byte-range source
+  (including its block cache), and retargets the current PCM ring on the
+  running audio graph instead of stopping and rebuilding `AVAudioEngine`. A
+  stale cached source or byte source falls back to fresh resolution/opening
+  before any retry budget is consumed.
 
 ## 1.0.0 - 2026-12-19
 

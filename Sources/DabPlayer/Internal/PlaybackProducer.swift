@@ -2,7 +2,13 @@ import AudioToolbox
 import Foundation
 
 enum PipelineEvent: Sendable {
-    case opened(duration: TimeInterval, isSeekable: Bool, fastSeekUsed: Bool, source: AudioSource)
+    case opened(
+        duration: TimeInterval,
+        isSeekable: Bool,
+        fastSeekUsed: Bool,
+        source: AudioSource,
+        byteSource: any ByteSource
+    )
     case startupReady
     case retrying(attempt: Int, error: PlayerError, hasStarted: Bool)
     case resumed
@@ -35,6 +41,7 @@ final class PlaybackProducer: @unchecked Sendable {
     private let initialResolveReason: ResolveReason
     private let byteSourceFactory: ByteSourceFactory?
     private let initialSource: AudioSource?
+    private let initialByteSource: (any ByteSource)?
     private let onEvent: @Sendable (PipelineEvent, UInt64) async -> Void
 
     init(
@@ -49,6 +56,7 @@ final class PlaybackProducer: @unchecked Sendable {
         initialResolveReason: ResolveReason,
         byteSourceFactory: ByteSourceFactory? = nil,
         initialSource: AudioSource? = nil,
+        initialByteSource: (any ByteSource)? = nil,
         onEvent: @escaping @Sendable (PipelineEvent, UInt64) async -> Void
     ) {
         self.entry = entry
@@ -66,6 +74,7 @@ final class PlaybackProducer: @unchecked Sendable {
         self.initialResolveReason = initialResolveReason
         self.byteSourceFactory = byteSourceFactory
         self.initialSource = initialSource
+        self.initialByteSource = initialByteSource
         self.onEvent = onEvent
     }
 
@@ -80,9 +89,11 @@ final class PlaybackProducer: @unchecked Sendable {
         var pendingInitialStartTime = initialStartTime
         var effectiveStartFrame = startFrame
         var pendingInitialSource = initialSource
+        var pendingInitialByteSource = initialByteSource
 
         while !Task.isCancelled {
             var usedCachedSource = false
+            var usedCachedByteSource = false
             do {
                 let source: AudioSource
                 if let cached = pendingInitialSource {
@@ -96,11 +107,18 @@ final class PlaybackProducer: @unchecked Sendable {
                     isFirstResolve = false
                     source = try await resolveSource(reason: reason)
                 }
-                let byteSource = try makeByteSource(
-                    source,
-                    preferSequential: preferSequentialOnRetry
-                )
-                preferSequentialOnRetry = !byteSource.isSeekable
+                let byteSource: any ByteSource
+                if let cached = pendingInitialByteSource {
+                    pendingInitialByteSource = nil
+                    byteSource = cached
+                    usedCachedByteSource = true
+                } else {
+                    byteSource = try makeByteSource(
+                        source,
+                        preferSequential: preferSequentialOnRetry
+                    )
+                    preferSequentialOnRetry = !byteSource.isSeekable
+                }
                 let resumeFrame = effectiveStartFrame + framesWritten
                 let requestedInitialTime: TimeInterval? = (framesWritten == 0 && effectiveStartFrame == 0)
                     ? pendingInitialStartTime
@@ -218,7 +236,8 @@ final class PlaybackProducer: @unchecked Sendable {
                             duration: openedDuration,
                             isSeekable: openedSeekable,
                             fastSeekUsed: usedFastSeek,
-                            source: source
+                            source: source,
+                            byteSource: byteSource
                         ),
                         generation
                     )
@@ -326,9 +345,9 @@ final class PlaybackProducer: @unchecked Sendable {
                 if Task.isCancelled || error is CancellationError {
                     return
                 }
-                if usedCachedSource {
-                    // A cached seek source can expire; fall through to a
-                    // fresh resolver attempt before counting a retry.
+                if usedCachedSource || usedCachedByteSource {
+                    // A cached seek source or its byte cache can expire; fall
+                    // through to fresh resolution before counting a retry.
                     continue
                 }
                 let failure = mapFailure(error)

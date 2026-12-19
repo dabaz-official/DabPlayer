@@ -261,6 +261,33 @@ final class PlaybackEngine: @unchecked Sendable {
         }
     }
 
+    /// Internal observation: whether a source node is installed and can be
+    /// retargeted to a new ring without rebuilding the audio graph.
+    var hasActiveSourceNode: Bool {
+        sourceNode != nil
+    }
+
+    /// Internal test observation: identity of the installed source node.
+    var sourceNodeIdentifier: ObjectIdentifier? {
+        sourceNode.map { ObjectIdentifier($0) }
+    }
+
+    /// Swaps the ring the existing render callback reads without stopping or
+    /// reconfiguring AVAudioEngine. The caller must keep the retired ring alive
+    /// while a render callback could still be reading it.
+    func retargetCurrentRing(_ ring: PCMRingBuffer) {
+        router.setNext(nil)
+        router.setCurrent(ring)
+    }
+
+    func startIfNeeded() throws {
+        if engine.isRunning {
+            shouldBeRunning = true
+            return
+        }
+        try start()
+    }
+
     func start() throws {
         do {
             try startHardwareEngine()

@@ -1,6 +1,23 @@
 import XCTest
 @testable import DabPlayer
 
+private final class ByteSourceFactoryCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage = 0
+
+    func increment() {
+        lock.lock()
+        storage += 1
+        lock.unlock()
+    }
+
+    var value: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
+    }
+}
+
 @MainActor
 final class DabPlayerTests: XCTestCase {
     private func manualConfiguration(
@@ -491,6 +508,62 @@ final class DabPlayerTests: XCTestCase {
         let stopped = await waitUntil { player.state == .stopped }
         XCTAssertTrue(stopped)
         XCTAssertTrue(recorder.failures.isEmpty)
+    }
+
+    func testSeekKeepsSourceNodeAndByteSource() async throws {
+        let fixtureName = "pair_a_lame.mp3"
+        let expected = try decodeReferenceFixture(fixtureName)
+        let factoryCounter = ByteSourceFactoryCounter()
+        let resolverRecorder = ResolverRecorder()
+        let fixtureURL = TestFixtures.url(fixtureName)
+        let player = DabPlayer(
+            configuration: manualConfiguration(),
+            mode: .manualRendering,
+            byteSourceFactory: { source, _ in
+                factoryCounter.increment()
+                guard case .file(let url) = source else {
+                    throw CancellationError()
+                }
+                return try FileByteSource(url: url)
+            }
+        )
+        let engine = try XCTUnwrap(player.engine)
+        player.play(AudioEntry(id: "seek-keep", resolver: { reason in
+            resolverRecorder.record(reason)
+            return .file(url: fixtureURL)
+        }))
+        var playing = await waitUntil {
+            if case .playing(let id) = player.state { return id == "seek-keep" }
+            return false
+        }
+        XCTAssertTrue(playing)
+        let nodeBeforeSeek = try XCTUnwrap(engine.sourceNodeIdentifier)
+        XCTAssertEqual(factoryCounter.value, 1)
+
+        player.seek(to: 0.25)
+        XCTAssertEqual(player.state, .buffering(entryID: "seek-keep"))
+        playing = await waitUntil {
+            if case .playing(let id) = player.state { return id == "seek-keep" }
+            return false
+        }
+        XCTAssertTrue(playing)
+        XCTAssertEqual(engine.sourceNodeIdentifier, nodeBeforeSeek)
+        XCTAssertEqual(factoryCounter.value, 1)
+        XCTAssertEqual(resolverRecorder.reasons.count, 1)
+
+        let targetFrame = Int((0.25 * 44_100).rounded())
+        let remaining = expected.frameCount - targetFrame
+        let buffered = await waitUntil(timeout: 5.0) {
+            engine.framesWritten >= UInt64(remaining)
+        }
+        XCTAssertTrue(buffered)
+        let rendered = try render(player, totalFrames: remaining)
+        XCTAssertEqual(
+            maxAbsDiff(rendered.left, Array(expected.left[targetFrame..<expected.frameCount])),
+            0,
+            accuracy: 1e-6
+        )
+        player.stop(clearQueue: true)
     }
 
     func testResolverLocalizedErrorIsPreserved() async throws {
