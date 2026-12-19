@@ -176,9 +176,16 @@ public protocol DabPlayerDelegate: AnyObject {
   entry becomes current; metadata for a preloaded next entry is buffered until
   that entry is audible. Sequential ICY streams report `duration == 0`,
   `isSeekable == false`, and `bufferedTime == nil`; `seek(to:)` is a no-op.
-  On a recoverable sequential-stream failure, retry opens a fresh request from
-  stream offset zero and appends decoded frames after buffered ring frames
-  drain; exact timeline continuity across reconnect is not guaranteed.
+  On a recoverable sequential-stream failure, retry reopens a fresh streaming
+  GET (skipping the HEAD selection probe), keeps the existing ring/entry
+  timeline, and lets buffered frames drain while fresh connection frames append
+  after them; `currentTime` and entry identity do not reset, and successful
+  frames reset the per-outage retry count. ICY has no resume offset, so the
+  missed broadcast interval cannot be fetched and a server replaying finite
+  content from its start can duplicate content; if reconnecting outlasts the
+  buffered audio, the facade shows `.buffering` until new frames arrive.
+  Active non-seekable sequential entries do not preload the next queue entry
+  or a `loopMode == .one` repeat, avoiding extra live HTTP connections.
 
 ## Queue and auto-advance
 

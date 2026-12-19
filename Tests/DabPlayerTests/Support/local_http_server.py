@@ -223,15 +223,25 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
             delay_ms = float(query.get("delay_ms", ["0"])[0])
         except ValueError:
             delay_ms = 0.0
+        try:
+            drop_delay_ms = float(query.get("drop_delay_ms", ["0"])[0])
+        except ValueError:
+            drop_delay_ms = 0.0
         drop_once = query.get("drop_once", ["0"])[0] == "1"
+        try:
+            drop_count = int(query.get("drop_count", ["0"])[0])
+        except ValueError:
+            drop_count = 0
+        if drop_once:
+            drop_count = max(drop_count, 1)
 
         do_drop = False
         if send_body and drop_after_bytes > 0:
-            if drop_once:
+            if drop_count > 0:
                 with self.server.icy_lock:
                     count = self.server.icy_drop_counts.get(self.path, 0)
-                    if count == 0:
-                        self.server.icy_drop_counts[self.path] = 1
+                    if count < drop_count:
+                        self.server.icy_drop_counts[self.path] = count + 1
                         do_drop = True
             else:
                 do_drop = True
@@ -267,6 +277,8 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
                 self.wfile.flush()
                 if delay_ms > 0:
                     time.sleep(delay_ms / 1000.0)
+            if do_drop and drop_delay_ms > 0:
+                time.sleep(drop_delay_ms / 1000.0)
         except (BrokenPipeError, ConnectionResetError):
             return
 

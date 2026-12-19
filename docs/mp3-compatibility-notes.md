@@ -184,10 +184,22 @@ New `MP3AssumptionTrimTests` (6 tests) cover:
 - Sequential streams report unknown length: `duration == 0`, `isSeekable ==
   false`, `bufferedTime == nil`, and `seek(to:)` is a no-op. On a recoverable
   network failure after decoding has written frames, the retry policy reopens a
-  fresh HTTP request from stream offset zero; its decoded frames append to the
-  ring after any already-buffered frames drain. There is no byte/frame-position
-  resume or timeline-continuity guarantee across reconnect, so live audio may
-  repeat or jump around the disconnect.
+  fresh HTTP GET from stream offset zero (skipping the HEAD selection probe on
+  sequential retries), reuses the existing ring/timeline, and lets already-
+  buffered frames drain while reconnecting; fresh connection frames append
+  after them. The entry identity, `currentTime`, and ring frame counters never
+  reset across reconnect, and successful frames reset the outage retry count so
+  each new outage gets the configured retry budget. If reconnect completes
+  within the buffered-audio lead, output can remain continuous with a forward
+  content jump equal to reconnect latency; if it takes longer, the ring
+  underruns, the facade reports buffering, and playback resumes when new frames
+  arrive. ICY has no resume offset: the missed broadcast interval cannot be
+  fetched, and a server that replays the same finite stream from the beginning
+  on reconnect will produce content repeats (server-dependent).
+- Live/non-seekable sequential entries do not preload the next queue entry or a
+  `loopMode == .one` repeat while active, avoiding an extra HTTP connection for
+  an infinite stream. If a finite sequential stream ends, the next queue entry
+  still starts via normal auto-advance (not a preloaded gapless handoff).
 - The streaming source bounds buffered HTTP body plus decoded logical bytes at
   512 KiB, suspends the URL session data task when exceeded, and resumes it
   after the decoder drains below half the cap. Recent logical bytes are
@@ -216,20 +228,26 @@ New `MP3AssumptionTrimTests` (6 tests) cover:
   and after each decode read, forwarding them as `PipelineEvent.metadata` for
   the producer generation. `DabPlayer` buffers per-token pending snapshots (up
   to 128) and flushes them at startup or audible preload switch. The producer
-  skips the MP3 byte-range seek planner for non-seekable sources. For a
-  non-seekable retry it resets the decoder seek target to zero so the fresh
-  connection starts at stream offset zero; the optional `assumeEncoderDelay`
-  leading trim is applied again to the fresh connection when that policy is
-  enabled.
+  skips the MP3 byte-range seek planner for non-seekable sources, remembers a
+  sequential source across retries so reconnects call
+  `HTTPRemoteByteSourceFactory` with `preferSequential: true` (direct streaming
+  GET, no HEAD round-trip), and resets the decoder seek target to zero so the
+  fresh connection starts at stream offset zero; the optional
+  `assumeEncoderDelay` leading trim is applied again to the fresh connection
+  when that policy is enabled.
+- `DabPlayer.startPreloadIfNeeded` skips preloading when the current entry's
+  opened source is non-seekable/sequential, and clears any staged preload.
 - `Tests/DabPlayerTests/Support/local_http_server.py` adds test-only
   `?icy=1&metaint=N` stream controls: static ICY headers and metadata blocks
   every `N` audio bytes, optional `delay_ms` throttling, and optional
-  `drop_after_bytes`/`drop_once` truncated responses that make URLSession report
-  a mid-stream transport error.
+  `drop_after_bytes`/`drop_once`/`drop_count`/`drop_delay_ms` truncated
+  responses that make URLSession report mid-stream transport errors; multiple
+  drops and a delay before close exercise ring-buffered continuity and retry
+  budget reset.
 
 ### Verification
 
-New `ICYMetadataTests` (6 tests) cover:
+`ICYMetadataTests` (9 tests) cover:
 
 - header normalization/filtering and metadata-block parsing with unescaped
   apostrophes, UTF-8, Latin-1 fallback, escaped quotes, and NUL padding;
@@ -244,15 +262,26 @@ New `ICYMetadataTests` (6 tests) cover:
   normal completion, and no failures;
 - fault injection: a first connection truncated mid-stream forces
   `.retry(attempt: 1)` with a fresh request, appends the fresh stream's frames,
-  completes playback once, and emits no failure; and
+  completes playback once, and emits no failure;
+- repeated-drop continuity: two delayed truncated connections force reconnect
+  twice while buffered frames drain; resolver reasons are
+  `initialLoad, retry(1), retry(1)` (retry count reset after successful
+  frames), playback completes once with no failures, and emitted progress
+  timestamps are non-decreasing;
+- `HTTPRemoteByteSourceFactory.make(preferSequential: true)` connects an
+  otherwise fixed-length-looking URL directly as `ICYStreamingByteSource` and
+  reproduces the fixture bytes, verifying the reconnect HEAD-bypass path;
+- live/preload suppression: an active sequential queue entry does not resolve
+  or stage the next entry with `.prefetch`, and `loopMode == .one` does not
+  resolve a preloaded repeat while the live stream plays; and
 - cancellation: stopping a throttled streaming connection while playing
   cancels cleanly with no late failure, queue-ended event, or state change.
 
 The existing remote resolver/streaming and decoder Range tests still pass
-through the fixed-length factory path. The default suite has 60
-hardware-independent tests (including `ConcurrencyTests` and FLAC fixtures)
-plus 8 opt-in macOS real-time tests skipped unless the hardware-validation
-environment variable is set.
+through the fixed-length factory path. The default suite has 63
+hardware-independent tests (including `ConcurrencyTests`, `RouteFailureTests`,
+and FLAC fixtures) plus 8 opt-in macOS real-time tests skipped unless the
+hardware-validation environment variable is set.
 
 ### Limits
 
@@ -279,10 +308,16 @@ environment variable is set.
   while the current entry plays. Pause applies backpressure only once buffering
   reaches the 512 KiB cap, and a suspended streaming connection remains open
   until the entry is replaced/stopped or the source is released.
-- Retry of a sequential stream restarts from stream offset zero and appends
-  fresh frames after any ring-buffered frames; it is not timeline-continuous
-  and can duplicate audio from the initial partial response or skip content
-  around the disconnect. Exhausted retry budget still fails terminally.
+- ICY provides no stream offset/timeline resume protocol. Reconnect reuses the
+  output ring and skips the HEAD probe on retries, but the missed broadcast
+  interval during the outage cannot be recovered; a server replaying the same
+  finite content from its start can still yield duplicate content. If the
+  reconnect gap exceeds ring-buffered audio, output underruns until fresh frames
+  arrive. Consecutive failed connections within one outage consume the retry
+  budget; exhausted retry budget still fails terminally.
+- Non-seekable sequential entries deliberately skip next/loop preloading while
+  active, so finite sequential entries lose preloaded gapless handoff even
+  though the library supports gapless preload for seekable files.
 - Fault injection covers truncated-body transport errors and stop during a
   throttled stream locally; it does not cover stalled sockets without data,
   TLS/network timeouts, or cancellation promptness while a synchronous HEAD or

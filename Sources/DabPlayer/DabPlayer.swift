@@ -493,8 +493,12 @@ public final class DabPlayer {
     private func startPreloadIfNeeded() {
         guard let currentTok = currentToken,
               let current = managed[currentTok],
-              current.startupReady
+              current.startupReady,
+              current.isSeekable
         else {
+            if nextToken != nil {
+                clearNextPreload()
+            }
             return
         }
         guard let plannedIndex = plannedNextIndex(),

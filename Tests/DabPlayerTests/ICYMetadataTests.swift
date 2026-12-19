@@ -289,6 +289,170 @@ final class ICYMetadataTests: XCTestCase {
         XCTAssertTrue(recorder.failures.isEmpty)
     }
 
+    func testICYStreamSurvivesRepeatedDropsAndKeepsMonotonicTimeline() async throws {
+        let server = try LocalTestServer()
+        defer { server.stop() }
+        let fixture = "pair_a_lame.mp3"
+        let expected = try decodeReferenceFixture(fixture)
+        let url = server.url(for: fixture, queryItems: [
+            URLQueryItem(name: "icy", value: "1"),
+            URLQueryItem(name: "metaint", value: "2048"),
+            URLQueryItem(name: "drop_after_bytes", value: "4096"),
+            URLQueryItem(name: "drop_count", value: "2"),
+            URLQueryItem(name: "drop_delay_ms", value: "200"),
+        ])
+        let player = DabPlayer(
+            configuration: DabPlayerConfiguration(
+                startupBufferDuration: 0.02,
+                targetBufferDuration: 1.0,
+                outputSampleRate: 44_100,
+                retryPolicy: RetryPolicy(maxRetries: 1, initialDelay: 0.01, maxDelay: 0.01)
+            ),
+            mode: .manualRendering
+        )
+        let recorder = EventRecorder()
+        player.delegate = recorder
+        let engine = try XCTUnwrap(player.engine)
+        let reasons = ResolverRecorder()
+        player.play(AudioEntry(id: "icy-repeated", resolver: { reason in
+            reasons.record(reason)
+            return .remote(url: url, headers: [:])
+        }))
+
+        let active = await waitUntil(timeout: 5.0) {
+            if case .playing = player.state { return true }
+            return player.state == .stopped
+        }
+        XCTAssertTrue(active)
+        let recovered = await waitUntil(timeout: 5.0) {
+            reasons.reasons.count >= 3 && engine.framesWritten >= UInt64(expected.frameCount)
+        }
+        XCTAssertTrue(recovered)
+        XCTAssertEqual(reasons.reasons.count, 3)
+        XCTAssertTrue(recorder.failures.isEmpty)
+        if case .initialLoad = reasons.reasons[0] {
+            // expected initial load
+        } else {
+            XCTFail("first connection should resolve with initialLoad")
+        }
+        for reason in reasons.reasons.dropFirst() {
+            if case .retry(let attempt) = reason {
+                XCTAssertEqual(attempt, 1)
+            } else {
+                XCTFail("each reconnect should resolve with retry(1)")
+            }
+        }
+
+        var rendered = 0
+        while player.state != .stopped && rendered < 400 {
+            _ = try engine.renderOffline(maxFrames: 4_096)
+            rendered += 1
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertEqual(player.state, .stopped)
+        XCTAssertEqual(recorder.queueEndedCount, 1)
+        XCTAssertEqual(recorder.entryChangeIDs, ["icy-repeated", nil])
+        XCTAssertTrue(recorder.failures.isEmpty)
+        var previousTime: TimeInterval = -1
+        for progress in recorder.progressEvents {
+            XCTAssertGreaterThanOrEqual(progress.currentTime + 0.001, previousTime)
+            previousTime = progress.currentTime
+        }
+    }
+
+    func testSequentialFactoryPreferFlagOpensStreamingSourceDirectly() throws {
+        let server = try LocalTestServer()
+        defer { server.stop() }
+        let fixture = "pair_a_lame.mp3"
+        let original = try Data(contentsOf: TestFixtures.url(fixture))
+        let source = try HTTPRemoteByteSourceFactory.make(
+            url: server.url(for: fixture),
+            headers: [:],
+            preferSequential: true
+        )
+        XCTAssertTrue(source is ICYStreamingByteSource)
+        XCTAssertFalse(source.isSeekable)
+        var collected = Data()
+        var offset: Int64 = 0
+        while true {
+            let chunk = try source.read(at: offset, count: 4_096)
+            if chunk.isEmpty { break }
+            collected.append(chunk)
+            offset += Int64(chunk.count)
+            XCTAssertLessThanOrEqual(collected.count, original.count)
+        }
+        XCTAssertEqual(collected, original)
+    }
+
+    func testLiveSequentialStreamDoesNotPreloadNextOrRepeatEntry() async throws {
+        let server = try LocalTestServer()
+        defer { server.stop() }
+        let liveURL = server.url(for: "markers_15s_lame.mp3", queryItems: [
+            URLQueryItem(name: "icy", value: "1"),
+            URLQueryItem(name: "metaint", value: "8192"),
+        ])
+
+        let player = DabPlayer(
+            configuration: DabPlayerConfiguration(
+                startupBufferDuration: 0.02,
+                targetBufferDuration: 0.5,
+                outputSampleRate: 44_100,
+                retryPolicy: RetryPolicy(maxRetries: 0, initialDelay: 0, maxDelay: 0)
+            ),
+            mode: .manualRendering
+        )
+        let recorder = EventRecorder()
+        player.delegate = recorder
+        let nextReasons = ResolverRecorder()
+        let entryA = AudioEntry(
+            id: "live-a",
+            source: .remote(url: liveURL, headers: [:])
+        )
+        let entryB = AudioEntry(id: "live-b", resolver: { reason in
+            nextReasons.record(reason)
+            return .remote(url: liveURL, headers: [:])
+        })
+        player.setQueue([entryA, entryB], startingAt: 0)
+        let playingA = await waitUntil(timeout: 5.0) {
+            if case .playing(let id) = player.state { return id == "live-a" }
+            return false
+        }
+        XCTAssertTrue(playingA)
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertNil(player.preloadedNextEntryID)
+        XCTAssertTrue(nextReasons.reasons.isEmpty)
+        XCTAssertTrue(recorder.failures.isEmpty)
+        player.stop(clearQueue: true)
+
+        let loopPlayer = DabPlayer(
+            configuration: DabPlayerConfiguration(
+                startupBufferDuration: 0.02,
+                targetBufferDuration: 0.5,
+                outputSampleRate: 44_100,
+                retryPolicy: RetryPolicy(maxRetries: 0, initialDelay: 0, maxDelay: 0)
+            ),
+            mode: .manualRendering
+        )
+        let loopReasons = ResolverRecorder()
+        let loopRecorder = EventRecorder()
+        loopPlayer.delegate = loopRecorder
+        loopPlayer.loopMode = .one
+        loopPlayer.play(AudioEntry(id: "live-loop", resolver: { reason in
+            loopReasons.record(reason)
+            return .remote(url: liveURL, headers: [:])
+        }))
+        let loopPlaying = await waitUntil(timeout: 5.0) {
+            if case .playing(let id) = loopPlayer.state { return id == "live-loop" }
+            return false
+        }
+        XCTAssertTrue(loopPlaying)
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertNil(loopPlayer.preloadedNextEntryID)
+        XCTAssertEqual(loopReasons.reasons.count, 1)
+        XCTAssertTrue(loopRecorder.failures.isEmpty)
+        loopPlayer.stop(clearQueue: true)
+    }
+
     func testStoppingSlowICYStreamCancelsWithoutLateFailure() async throws {
         let server = try LocalTestServer()
         defer { server.stop() }

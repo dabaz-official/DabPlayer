@@ -304,9 +304,15 @@ enum HTTPRemoteByteSourceFactory {
         url: URL,
         headers: [String: String],
         blockSize: Int = 8_192,
-        maxCachedBlocks: Int = 16
+        maxCachedBlocks: Int = 16,
+        preferSequential: Bool = false
     ) throws -> any ByteSource {
         let icyHeaders = headersRequestingICYMetadata(headers)
+        if preferSequential {
+            // Reconnecting a live sequential stream skips the HEAD selection
+            // round-trip and opens the streaming GET directly.
+            return try ICYStreamingByteSource(url: url, headers: icyHeaders)
+        }
         let headResponse = try HTTPRangeClient.fetch(
             url: url,
             headers: icyHeaders,

@@ -59,6 +59,7 @@ final class PlaybackProducer: @unchecked Sendable {
         var isFirstResolve = true
         var retryAttempt = 0
         var recoveringAfterRetry = false
+        var preferSequentialOnRetry = false
 
         while !Task.isCancelled {
             do {
@@ -67,7 +68,11 @@ final class PlaybackProducer: @unchecked Sendable {
                     : .retry(attempt: max(1, retryAttempt))
                 isFirstResolve = false
                 let source = try await resolveSource(reason: reason)
-                let byteSource = try makeByteSource(source)
+                let byteSource = try makeByteSource(
+                    source,
+                    preferSequential: preferSequentialOnRetry
+                )
+                preferSequentialOnRetry = !byteSource.isSeekable
                 let resumeFrame = startFrame + framesWritten
                 let decoder: PCMDecoder
                 let openedDuration: TimeInterval
@@ -320,7 +325,10 @@ final class PlaybackProducer: @unchecked Sendable {
         )
     }
 
-    private func makeByteSource(_ source: AudioSource) throws -> any ByteSource {
+    private func makeByteSource(
+        _ source: AudioSource,
+        preferSequential: Bool
+    ) throws -> any ByteSource {
         do {
             switch source {
             case .remote(let url, let headers):
@@ -336,7 +344,11 @@ final class PlaybackProducer: @unchecked Sendable {
                         retryable: false
                     )
                 }
-                return try HTTPRemoteByteSourceFactory.make(url: url, headers: headers)
+                return try HTTPRemoteByteSourceFactory.make(
+                    url: url,
+                    headers: headers,
+                    preferSequential: preferSequential
+                )
             case .file(let url):
                 return try FileByteSource(url: url)
             }
