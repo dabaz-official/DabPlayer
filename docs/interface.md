@@ -1,14 +1,14 @@
-# DabPlayer Interface Draft
+# DabPlayer Interface Contract
 
-> **Status:** Phase 3 implementation draft. The single-entry core, preloaded
-> gapless linear queue transitions, bounded byte-range MP3 seek (CBR/VBR,
+> **Status:** v1.0 public API contract (see
+> [`CHANGELOG.md`](../CHANGELOG.md)). The single-entry core, preloaded gapless
+> linear queue transitions, bounded byte-range MP3 seek (CBR/VBR,
 > matching-rate and resampled output), sequential ICY HTTP streaming with
 > metadata events, FLAC decoding/playback and bounded fixed-block seek,
-> built-in parametric equalizer,
-> custom effect units, mixed-output audio tap, and iOS interruption/route-change
-> coordinator are implemented; device-level real-time validation and the
-> remaining questions below are follow-ups. Exact Swift spelling and defaults
-> may change.
+> built-in parametric equalizer, custom effect units, mixed-output audio tap,
+> and iOS interruption/route-change coordinator are implemented. Public Swift
+> spelling and defaults are covered by the versioning policy below; host setup
+> is illustrated in [`host-integration.md`](host-integration.md).
 
 ## Design rules
 
@@ -160,6 +160,11 @@ public protocol DabPlayerDelegate: AnyObject {
   preloaded or decoded.
 - Progress is throttled (target: 4–10 updates per second while playing) and
   emits a final value on pause, stop, seek settle, and entry completion.
+- Timing semantics: `currentTime`, `PlayerProgress`, `currentEntryChanged`, and
+  `queueEnded` follow the local rendered PCM timeline (ring frames consumed),
+  not the physical output device's presentation clock. System/output-route
+  latency (for example Bluetooth buffering) is not subtracted, so audible
+  arrival can lag local state; events remain ordered on the main actor.
 - `queueEnded` fires once when the queue finishes with `loopMode == .off`; state
   then becomes `.stopped`.
 - A recoverable stream failure stays in `.buffering` while retry policy runs.
@@ -221,9 +226,11 @@ public protocol DabPlayerDelegate: AnyObject {
   capability, and `seek(to:)` is a no-op leaving state/events unchanged when
   unavailable or no entry is active. Seeking during playback transitions
   through `.buffering` and back to `.playing`; seeking while paused settles in
-  `.paused` at the new position. M4A uses its `moov` sample table for direct
-  Range access. The byte-range windowed-decode planner covers LAME `Info` CBR
-  and `Xing` VBR MP3 at matching or resampled integer output sample rates;
+  `.paused` at the new position. M4A's `moov` sample tables are read by the
+  AudioToolbox callback parser through the range-addressable byte source to
+  jump directly to byte offsets. The byte-range windowed-decode planner covers
+  LAME `Info` CBR and `Xing` VBR MP3 at matching or resampled integer output
+  sample rates;
   metadata-less/untagged MP3, unlocatable VBR anchors, and non-integer output
   rates fall back to the system callback seek (which scans compressed bytes
   forward). Native `.flac` files use the system AudioToolbox FLAC decoder,
@@ -348,7 +355,9 @@ public var audioTap: AudioFrameTap?        // mixed stereo output; nil removes
 
 - EQ bands are applied to the mixed stereo output through an internal
   `AVAudioUnitEQ`; an empty array disables EQ and restores the direct output
-  path. Changing bands while playing rewires the graph (brief interruption).
+  path. Adding the first band or clearing the last band while playing rewires
+  the graph (brief interruption); changing bands while enabled updates
+  parameters in place.
 - Custom host-created `AVAudioUnit` effect nodes are deduplicated by instance,
   attached while installed, ordered after the built-in time-pitch/EQ nodes and
   before the main mixer, and detached when removed. Hosts must provide
@@ -400,7 +409,7 @@ public final class DabAudioSessionCoordinator {
 - The coordinator observes the shared `AVAudioSession` interruption and route
   change notifications only. The host still owns category/mode/policy, route
   picker UI, and Now Playing integration.
-- Auto-pause resumes only active playback; auto-resume requires both the system
+- Auto-pause pauses only active playback; auto-resume requires both the system
   `shouldResume` option and prior activity. The host can instead handle
   transitions in `onInterruption`/`onRouteChange` callbacks.
 - Available on iOS only. No macOS route-change helper is currently provided.
@@ -412,6 +421,9 @@ public final class DabAudioSessionCoordinator {
   architecture-level evaluation pending hardware validation.
 
 ## Host responsibilities
+
+The integration sequence and a minimal Swift example are in
+[`host-integration.md`](host-integration.md).
 
 - **Audio session and interruptions (iOS):** configure category/mode/policy,
   handle interruptions, route changes, and media-services reset, then call
@@ -427,6 +439,39 @@ public final class DabAudioSessionCoordinator {
   `AVAudioUnit` effect nodes, and a mixed-output frame tap; smooth live
   parameter updates remain follow-ups. The internal graph leaves insertion
   points above the mixer.
+
+## Versioning and v1.0 public API contract
+
+- **Stable surface:** `DabPlayer`, `DabPlayerDelegate`, `AudioEntry`,
+  `AudioSource`, `ResolveReason`, `LoopMode`, `PlayerState`, `PlayerEvent`,
+  `PlayerProgress`, `PlayerError`, `EqualizerBand`, `AudioFrameTap`,
+  `RetryPolicy`, `DabPlayerConfiguration`, and the iOS-only
+  `DabAudioSessionCoordinator`, including their public members. Internal
+  targets, `Spike/`, tests, and validation notes are not public API.
+- **Version policy:** semantic versioning for SwiftPM source compatibility.
+  A major version is required to remove or rename public API or to change
+  documented playback, timing, queue, seek, or trimming semantics. Additive
+  API whose defaults preserve existing behavior is a minor change; fixes that
+  do not alter the contract are patches. Prefer deprecating before removal and
+  record public changes in [`CHANGELOG.md`](../CHANGELOG.md). The package
+  version is delivered by the corresponding git tag/release.
+- **v1.0 scope:** MP3 (MPEG Layer III), AAC/M4A, and native FLAC through
+  AudioToolbox; local files and fixed-length HTTP Range remote sources;
+  sequential ICY streams with metadata snapshots; preloaded gapless linear
+  queue and loop modes; seek with matching and resampled integer output rates
+  and documented format-specific fallbacks; volume, rate, parametric EQ,
+  host `AVAudioUnit` effects, and mixed-output audio tap; resolver, retry,
+  cancellation, structured events/errors, and the iOS interruption/route
+  coordinator. Release defaults are those documented in this file.
+- **Non-goals / host-owned in v1.0:** Ogg Vorbis (deferred per ADR 0002),
+  AirPlay 2 protocol or route implementation, custom multichannel/spatial
+  rendering, embedded tag/artwork/lyrics/Now Playing, audio-session policy and
+  route-picker UI, crossfade/beat-aware AutoMix/second deck, and
+  persistence/history. Known validation and fixture limits in
+  [`flac-support.md`](flac-support.md),
+  [`mp3-compatibility-notes.md`](mp3-compatibility-notes.md), and the hardware
+  validation reports remain documented constraints rather than v1.0 API
+  guarantees.
 
 ## Phase 0 outcomes and remaining questions
 
@@ -467,17 +512,20 @@ Implemented in Phase 1 (from the Phase 0 proposals):
 - Final progress on seek settle is emitted when the post-seek decoder reaches
   its startup threshold; periodic progress ticks target roughly 8 Hz.
 
-Still open for later phases:
+Known limits and open verification beyond the v1.0 API contract:
 
-- Final startup/buffer defaults (currently 0.1 s / 1.0 s) and real-time
-  underrun/seek policy on a live audio device.
+- Startup/buffer defaults are fixed at 0.1 s / 1.0 s for v1.0; route-specific
+  tuning and live-device underrun/seek policy remain documented limits.
 - Audible-boundary event timing: the main actor reconciles the router's atomic
   current handle on its progress tick; output frames are sample-exact at the
   boundary, but event timestamp tolerance on a live device remains to validate.
-- Live-network ICY streaming and device/real-time validation remain open; ICY
-  `metadata` events and sequential ICY HTTP streams are implemented as
-  documented below and in
-  [`mp3-compatibility-notes.md`](mp3-compatibility-notes.md).
+- Live-network ICY streaming and broader device/route coverage remain
+  validation gaps; ICY `metadata` events and sequential ICY HTTP streams are
+  implemented as documented in
+  [`mp3-compatibility-notes.md`](mp3-compatibility-notes.md), and recorded
+  hardware validation is in
+  [`macos-realtime-validation.md`](macos-realtime-validation.md) and
+  [`ios-realtime-validation.md`](ios-realtime-validation.md).
 - `assumeEncoderDelay` is implemented for metadata-less MP3 as documented
   above; the VBR/resampled byte-range seek planner is implemented for
   tagged `Xing`/`Info` streams, while metadata-less MP3 and ambiguous VBR

@@ -5,23 +5,23 @@ the path from a remote or local audio resource to decoded PCM and speaker
 output; catalog, metadata, queue policy, persistence, and UI stay in the host
 app.
 
-> **Status:** Phase 3 in progress. The production package at the repository
-> root implements the single-entry core — local/remote MP3, AAC/M4A, and FLAC
-> decoding, bounded Range streaming, buffering, pause/resume, seek,
+> **Status:** v1.0 public API contract (see
+> [`CHANGELOG.md`](CHANGELOG.md) and the versioning policy in
+> [`docs/interface.md`](docs/interface.md)). The production package at the
+> repository root implements the single-entry core — local/remote MP3, AAC/M4A,
+> and FLAC decoding, bounded Range streaming, buffering, pause/resume, seek,
 > volume/rate, ordered state/progress events, resolver/retry/cancellation —
 > preloaded gapless queue transitions with atomic ring handoff, loop modes,
-> non-interrupting queue edits, a bounded byte-range seek planner for LAME
-> `Info` CBR and `Xing` VBR MP3 (matching-rate and resampled output), an opt-in
+> non-interrupting queue edits, bounded byte-range seek planners for tagged
+> MP3 (matching-rate and resampled output) and fixed-block FLAC, an opt-in
 > metadata-less MP3 `assumeEncoderDelay` trimming policy with optional
 > `expectedDuration`, sequential ICY HTTP streaming with in-band metadata
-> events, and Phase 3 effects/system integration:
-> parametric equalizer bands,
-> host-provided `AVAudioUnit` effect nodes, a mixed-output audio frame tap,
-> and an iOS `AVAudioSession` interruption/route-change coordinator.
-> Device-level real-time validation and the
-> remaining limits in `docs/phase-1-notes.md`, `docs/phase-2-notes.md`, and
-> `docs/phase-3-notes.md` are follow-up work. The throwaway Phase 0 spike
-> remains under `Spike/`.
+> events, parametric equalizer bands, host-provided `AVAudioUnit` effect
+> nodes, a mixed-output audio frame tap, and an iOS `AVAudioSession`
+> interruption/route-change coordinator. Known validation and fixture limits
+> are recorded in `docs/phase-1-notes.md`, `docs/phase-2-notes.md`,
+> `docs/phase-3-notes.md`, `docs/flac-support.md`, and the hardware validation
+> reports. The throwaway Phase 0 spike remains under `Spike/`.
 
 ## Scope
 
@@ -74,9 +74,35 @@ network buffer -> demuxer -> decoder -> PCM ring buffer -> Deck
 - **Source boundary:** expiring CDN URLs are resolved through a caller-supplied
   async resolver, so the core never depends on a music service.
 
+## Host integration
+
+```swift
+import DabPlayer
+
+// Illustrative host snippet: controller is a @MainActor DabPlayerDelegate and
+// api.freshURL returns a fresh URL for initial load, prefetch, and retries.
+let player = DabPlayer()
+player.delegate = controller
+player.play(AudioEntry(id: trackID, resolver: { reason in
+    .remote(url: try await api.freshURL(for: trackID, reason: reason), headers: [:])
+}))
+```
+
+On iOS, configure and activate the host `AVAudioSession` (for example
+`.playback`) before creating the player when using hardware-native output, and
+optionally attach `DabAudioSessionCoordinator` for interruption/route
+observation. The host keeps category/mode policy, route UI, Now Playing,
+catalog/queue policy, metadata presentation, and media-services reset. See
+[`docs/host-integration.md`](docs/host-integration.md) for the full integration
+sequence, event/time semantics, error handling, and ownership rules.
+
 ## Documents
 
-- [`docs/interface.md`](docs/interface.md) — public API and behavioral draft
+- [`docs/interface.md`](docs/interface.md) — v1.0 public API contract,
+  behavior, and version policy
+- [`docs/host-integration.md`](docs/host-integration.md) — host setup,
+  transport/event handling, and ownership boundaries
+- [`CHANGELOG.md`](CHANGELOG.md) — public API and release history
 - [`docs/phase-0-spike.md`](docs/phase-0-spike.md) — Phase 0 research brief
 - [`docs/phase-0-findings.md`](docs/phase-0-findings.md) — Phase 0 findings
   and recommendation for Phase 1

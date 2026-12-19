@@ -47,11 +47,17 @@ public final class DabAudioSessionCoordinator {
     /// Simplified route-change category mapped from
     /// `AVAudioSession.RouteChangeReason`.
     public enum RouteChangeKind: Sendable, Equatable {
+        /// A new output route became available.
         case newDeviceAvailable
+        /// The previous output route became unavailable.
         case oldDeviceUnavailable
+        /// The audio session category changed.
         case categoryChange
+        /// The existing route's configuration changed.
         case routeConfigurationChange
+        /// An explicit output override changed.
         case override
+        /// Any other or unrecognized route-change reason.
         case unknown
     }
 
@@ -70,16 +76,21 @@ public final class DabAudioSessionCoordinator {
     /// unavailable (for example headphones are unplugged). Defaults to false.
     public var pauseOnOldDeviceUnavailable: Bool
 
-    /// Called after the coordinator handles an interruption phase.
+    /// Called on the main actor after the coordinator handles an interruption
+    /// phase (including optional pause/resume).
     public var onInterruption: ((InterruptionPhase) -> Void)?
 
-    /// Called after the coordinator handles a route change.
+    /// Called on the main actor after the coordinator handles a route change
+    /// (including optional pause on an unavailable old device).
     public var onRouteChange: ((RouteChangeKind) -> Void)?
 
     private let observerStore = NotificationObserverStore()
     private var isObserving = false
     private var wasActiveBeforeInterruption = false
 
+    /// Creates a coordinator attached to `player`. The host remains responsible
+    /// for configuring and activating `AVAudioSession`, route selection UI, and
+    /// deciding whether the supplied transport policy is appropriate.
     public init(
         player: DabPlayer,
         autoPauseOnInterruption: Bool = true,

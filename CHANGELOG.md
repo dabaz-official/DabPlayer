@@ -1,0 +1,52 @@
+# Changelog
+
+All notable changes to the DabPlayer public API and behavior are documented in
+this file. Versions follow the semantic-versioning policy in
+[`docs/interface.md`](docs/interface.md); a package release is identified by
+its git tag.
+
+## 1.0.0 - 2026-12-19
+
+Initial v1.0 public API contract for the standalone Swift package (iOS 15+,
+macOS 13+).
+
+### Added and stabilized
+
+- `DabPlayer` main-actor facade with `AudioEntry`/`AudioSource`/resolver
+  loading, linear queue management, preloaded gapless transitions, loop modes,
+  volume/rate control, seek, and ordered state/progress/error/metadata events.
+- Local, HTTP Range, and sequential ICY playback with retry/cancellation and
+  structured `PlayerError` reporting.
+- System-framework decoding for MP3 (MPEG Layer III), AAC/M4A, and native FLAC
+  through AudioToolbox, including trimming, duration scaling, and mono-to-stereo
+  output.
+- Bounded byte-range windowed seek for LAME `Info`/`Xing` MP3 and fixed-block
+  FLAC at matching and resampled integer output sample rates, with documented
+  system-seek fallbacks; metadata-less MP3 opt-in `assumeEncoderDelay` policy
+  with optional `expectedDuration`.
+- Sequential ICY metadata snapshots and reconnect continuity behavior.
+- Parametric `EqualizerBand` support, host-provided `AVAudioUnit` effect chain,
+  and `AudioFrameTap` mixed-output tap.
+- iOS-only `DabAudioSessionCoordinator` for interruption and route-change
+  observation with host-owned session policy.
+- Public API doc comments, host integration guide, v1.0 versioning policy, and
+  offline local verification via `./Scripts/verify.sh build test tsan ios`.
+
+### Verification baseline
+
+- Local suite: 78 tests (70 hardware-independent tests plus 8 opt-in macOS
+  hardware real-time tests skipped by default); ThreadSanitizer ring/router/
+  facade suite; generic iOS Simulator build.
+- Recorded hardware validation reports: macOS built-in speakers and AirPods Pro
+  Bluetooth routes; iPhone 16 Pro iOS 27.3 local/AirPods/interruption/
+  background flows. See `docs/macos-realtime-validation.md` and
+  `docs/ios-realtime-validation.md`.
+
+### Known limits outside the v1.0 contract
+
+- Ogg Vorbis is deferred per `docs/adr/0002-defer-ogg-vorbis.md`.
+- AirPlay 2 protocol/route adaptation, multichannel/spatial rendering, embedded
+  tag/artwork/lyrics parsing, Now Playing/audio-session policy, crossfade/
+  AutoMix/second deck, and persistence/history remain host-owned or deferred.
+- Fixture and validation limits in `docs/flac-support.md`,
+  `docs/mp3-compatibility-notes.md`, and the hardware validation reports apply.

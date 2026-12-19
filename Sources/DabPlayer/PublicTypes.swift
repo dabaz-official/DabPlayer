@@ -9,7 +9,8 @@ public enum AudioSource: Sendable, Hashable {
     /// streams can expose metadata events; responses with `icy-metaint` or no
     /// fixed length are opened as non-seekable sequential streams.
     case remote(url: URL, headers: [String: String])
-    /// A local file URL.
+    /// A local file URL. Security-scoped resource access lifetime and sandbox
+    /// permissions remain the host's responsibility.
     case file(url: URL)
 }
 
@@ -46,6 +47,8 @@ public struct AudioEntry: Identifiable, Sendable {
     /// It is ignored for streams that carry container/LAME trim metadata.
     public let expectedDuration: TimeInterval?
 
+    /// Creates a queue entry. Either `source` or `resolver` must be present;
+    /// passing neither produces a terminal `.invalidSource` failure if played.
     public init(
         id: String,
         source: AudioSource? = nil,
@@ -114,6 +117,8 @@ public struct EqualizerBand: Sendable, Equatable {
     /// Whether this band is active. Disabled bands are bypassed.
     public var isEnabled: Bool
 
+    /// Creates a parametric band. Non-finite values fall back to defaults and
+    /// finite values are clamped to the documented ranges.
     public init(
         frequency: Float = 1_000,
         bandwidth: Float = 1.0,
@@ -164,6 +169,7 @@ public struct PlayerProgress: Sendable, Equatable {
     /// when unknown/not applicable.
     public var bufferedTime: TimeInterval?
 
+    /// Creates a progress snapshot using the local rendered timeline.
     public init(currentTime: TimeInterval, duration: TimeInterval, bufferedTime: TimeInterval? = nil) {
         self.currentTime = currentTime
         self.duration = duration
@@ -218,7 +224,8 @@ public struct PlayerError: Error, Sendable, Equatable {
         case audioOutput
         /// Seeking is unavailable for the active stream.
         case seekUnavailable
-        /// An operation was explicitly cancelled.
+        /// An operation was explicitly cancelled. Superseded stale work is
+        /// discarded silently and does not emit `.failed(.cancelled)`.
         case cancelled
     }
 
@@ -230,6 +237,8 @@ public struct PlayerError: Error, Sendable, Equatable {
     /// implementation-specific and should not be shown as primary UI copy.
     public let underlyingDescription: String?
 
+    /// Creates a structured playback error. `underlyingDescription` is
+    /// diagnostic detail and should not be used as primary UI copy.
     public init(code: Code, message: String, underlyingDescription: String? = nil) {
         self.code = code
         self.message = message
@@ -246,6 +255,8 @@ public struct RetryPolicy: Sendable, Equatable {
     /// Upper bound for exponential retry delay, in seconds.
     public var maxDelay: TimeInterval
 
+    /// Creates a retry policy. `maxRetries` is clamped to zero or greater and
+    /// delays are clamped to zero or greater.
     public init(maxRetries: Int = 2, initialDelay: TimeInterval = 0.5, maxDelay: TimeInterval = 4.0) {
         self.maxRetries = max(0, maxRetries)
         self.initialDelay = max(0, initialDelay)
@@ -255,10 +266,11 @@ public struct RetryPolicy: Sendable, Equatable {
 
 /// Value-typed player configuration.
 public struct DabPlayerConfiguration: Sendable, Equatable {
-    /// Audio buffered before playback starts, in seconds.
+    /// Audio buffered before playback starts, in seconds. Negative values are
+    /// clamped to zero.
     public var startupBufferDuration: TimeInterval
     /// Target streaming buffer duration used to size the bounded ring, in
-    /// seconds.
+    /// seconds. Values below 0.01 are clamped to 0.01.
     public var targetBufferDuration: TimeInterval
     /// Opt-in speculative trimming for MP3 streams that contain no Xing/Info
     /// trim metadata (so AudioToolbox leaves encoder delay/padding in the
@@ -277,11 +289,12 @@ public struct DabPlayerConfiguration: Sendable, Equatable {
     /// not use the assumed delay. Defaults to false.
     public var assumeEncoderDelay: Bool
     /// Output sample rate; `nil` uses hardware-native rate (or 44.1 kHz when
-    /// unavailable).
+    /// unavailable). Non-positive values are treated as `nil`.
     public var outputSampleRate: Double?
     /// Retry policy for recoverable failures.
     public var retryPolicy: RetryPolicy
 
+    /// Creates a player configuration with the documented release defaults.
     public init(
         startupBufferDuration: TimeInterval = 0.1,
         targetBufferDuration: TimeInterval = 1.0,

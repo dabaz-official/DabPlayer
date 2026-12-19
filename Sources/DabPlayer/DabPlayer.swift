@@ -39,13 +39,18 @@ public final class DabPlayer {
     public private(set) var state: PlayerState = .idle
     /// Entry that became audible, or nil before startup or after stop/end.
     public private(set) var currentEntry: AudioEntry?
-    /// Current playback position in seconds.
+    /// Current playback position in seconds on the active entry's local
+    /// rendered PCM timeline. Output-route presentation latency is not
+    /// subtracted from this value.
     public private(set) var currentTime: TimeInterval = 0
     /// Active entry duration in seconds; updated when the container is opened.
+    /// Zero means duration is unknown (for example a live sequential stream).
     public private(set) var duration: TimeInterval = 0
-    /// Absolute buffered-audio position on the `currentTime` timeline, or nil.
+    /// Absolute buffered-audio position on the `currentTime` timeline, or nil
+    /// when unknown or not applicable (for example sequential streams).
     public private(set) var bufferedTime: TimeInterval?
-    /// Whether the active entry supports seeking.
+    /// Whether the active entry supports seeking. False before an entry opens
+    /// and after stop/end.
     public private(set) var isSeekable: Bool = false
 
     private var volumeStorage: Float = 1.0
@@ -156,6 +161,8 @@ public final class DabPlayer {
     private var completionHandled = false
 
     /// Create a player with `configuration`. Must be called on the main actor.
+    /// On iOS, configure and activate the shared `AVAudioSession` before
+    /// creating the player when relying on hardware-native output sampling.
     public convenience init(configuration: DabPlayerConfiguration = .init()) {
         self.init(configuration: configuration, mode: .realtime)
     }
@@ -185,7 +192,8 @@ public final class DabPlayer {
 
     // MARK: - Transport
 
-    /// Replace the queue with `entry` and start it.
+    /// Replace the queue with `entry` and start it. Any active entry and
+    /// in-flight load/decode work are cancelled before the new entry loads.
     public func play(_ entry: AudioEntry) {
         queueEntries = [entry]
         queueIndex = 0
@@ -198,7 +206,9 @@ public final class DabPlayer {
         )
     }
 
-    /// Replace the queue and start the entry at `startingAt`.
+    /// Replace the queue and start the entry at `startingAt`. Empty arrays and
+    /// out-of-range indices are ignored without changing state or emitting
+    /// events.
     public func setQueue(_ entries: [AudioEntry], startingAt index: Int) {
         guard !entries.isEmpty, entries.indices.contains(index) else { return }
         queueEntries = entries
@@ -284,7 +294,9 @@ public final class DabPlayer {
         startPreloadIfNeeded()
     }
 
-    /// Stop playback. When `clearQueue` is true the queue is also cleared.
+    /// Stop playback. When `clearQueue` is true the queue is also cleared;
+    /// otherwise queue entries and the current index are retained for a later
+    /// transport command, while the active entry and timeline are reset.
     public func stop(clearQueue: Bool = true) {
         reconcileAudibleEntrySwitch()
         let shouldEmitFinalProgress: Bool
@@ -323,7 +335,9 @@ public final class DabPlayer {
     }
 
     /// Seek to `time` in seconds. Clamped to `0...duration` and ignored when
-    /// the active entry is not seekable or no entry is active.
+    /// the active entry is not seekable, no entry is active, or `time` is
+    /// non-finite. The request is asynchronous; observe state/progress events
+    /// for settle.
     public func seek(to time: TimeInterval) {
         reconcileAudibleEntrySwitch()
         guard let token = currentToken, let current = managed[token] else { return }
