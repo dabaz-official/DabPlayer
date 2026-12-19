@@ -109,9 +109,11 @@ milliseconds); route switching is recovery, not sample-continuous playback.
   `AVAudioSession` spatial-playback preference/property APIs are unavailable
   (`AVAudioSession` spatial APIs are iOS/visionOS-scoped), and CoreAudio
   exposes the AirPods route as a 2-channel output without an app-level
-  Personalized Spatial Audio toggle or HRTF profile. Whether macOS spatializes
-  stereo or applies head tracking is therefore controlled by the system and
-  AirPods/user settings, not by DabPlayer.
+  Personalized Spatial Audio toggle or HRTF profile. Apple exposes Spatial
+  Audio per supported app/content on Apple silicon Macs (menu bar AirPods icon
+  or Control Center Sound); a generic stereo `AVAudioEngine` validation
+  harness is not guaranteed to be treated as spatial-capable content, so this
+  probe verifies ordinary stereo playback rather than macOS Spatial Audio.
 - **Subjective listening:** automated tests cannot hear or judge
   spatialization, head tracking, personalized HRTF, timbre, or stereo
   centering. The stereo probe provides audible left-only/right-only/dual/swapped
