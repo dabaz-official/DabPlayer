@@ -97,8 +97,9 @@ Current evidence:
 
 - **Phase 2 gapless queue:** superseded by
   [`phase-2-notes.md`](phase-2-notes.md) (preloaded next ring + atomic render
-  handoff); `ResolveReason.prefetch` remains unused because preloading calls
-  the entry source/resolver directly.
+  handoff). Upcoming-entry preload now resolves with
+  `ResolveReason.prefetch`; active entries use `.initialLoad` and retries use
+  `.retry(attempt:)`.
 - **Device real-time validation:** live-device pacing, underrun behavior, and
   the render-callback allocation/retain audit from the Phase 0 findings are
   still pending.

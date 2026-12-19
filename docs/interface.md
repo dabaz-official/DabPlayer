@@ -64,7 +64,11 @@ Rules:
   trim metadata; when finite and positive it lets the opt-in
   `assumeEncoderDelay` policy derive untagged MP3 trailing padding.
 - If `resolver` is present it is authoritative for initial load, prefetch, and
-  retries. Static `source` is for fixed URLs and local files.
+  retries. Static `source` is for fixed URLs and local files. Starting an entry
+  as the active entry resolves with `.initialLoad`; preloading an upcoming entry
+  resolves with `.prefetch` and does not resolve again when promoted to current.
+  Failures after the first resolve attempt retry with `.retry(attempt:)`
+  starting at 1.
 - Resolving is lazy and just-in-time. A host can return a fresh expiring CDN
   URL when preloading the next entry or retrying a failed stream.
 - A resolver must be safe to call from a non-main task. DabPlayer cancels
@@ -437,11 +441,10 @@ Still open for later phases:
 - Audible-boundary event timing: the main actor reconciles the router's atomic
   current handle on its progress tick; output frames are sample-exact at the
   boundary, but event timestamp tolerance on a live device remains to validate.
-- `prefetch` resolve reasons (preloading currently uses the entry
-  source/resolver directly); ICY `metadata` events and sequential ICY HTTP
-  streams are implemented as documented below and in
-  [`mp3-compatibility-notes.md`](mp3-compatibility-notes.md), with live-network
-  and device validation still open.
+- Live-network ICY streaming and device/real-time validation remain open; ICY
+  `metadata` events and sequential ICY HTTP streams are implemented as
+  documented below and in
+  [`mp3-compatibility-notes.md`](mp3-compatibility-notes.md).
 - `assumeEncoderDelay` is implemented for metadata-less MP3 as documented
   above; the VBR/resampled byte-range seek planner is implemented for
   tagged `Xing`/`Info` streams, while metadata-less MP3 and ambiguous VBR

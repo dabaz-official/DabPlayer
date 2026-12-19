@@ -534,7 +534,8 @@ public final class DabPlayer {
             ring: ring,
             startupFrames: threshold,
             startFrame: 0,
-            generation: token
+            generation: token,
+            initialResolveReason: .prefetch
         ) { [weak self] event, eventToken in
             await self?.handle(event: event, generation: eventToken)
         }
@@ -630,7 +631,8 @@ public final class DabPlayer {
             ring: ring,
             startupFrames: threshold,
             startFrame: startFrame,
-            generation: token
+            generation: token,
+            initialResolveReason: .initialLoad
         ) { [weak self] event, eventToken in
             await self?.handle(event: event, generation: eventToken)
         }

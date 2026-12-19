@@ -27,6 +27,7 @@ final class PlaybackProducer: @unchecked Sendable {
     private let startupFrames: Int
     private let startFrame: Int64
     private let generation: UInt64
+    private let initialResolveReason: ResolveReason
     private let onEvent: @Sendable (PipelineEvent, UInt64) async -> Void
 
     init(
@@ -37,6 +38,7 @@ final class PlaybackProducer: @unchecked Sendable {
         startupFrames: Int,
         startFrame: Int64,
         generation: UInt64,
+        initialResolveReason: ResolveReason,
         onEvent: @escaping @Sendable (PipelineEvent, UInt64) async -> Void
     ) {
         self.entry = entry
@@ -46,6 +48,7 @@ final class PlaybackProducer: @unchecked Sendable {
         self.startupFrames = max(1, startupFrames)
         self.startFrame = max(0, startFrame)
         self.generation = generation
+        self.initialResolveReason = initialResolveReason
         self.onEvent = onEvent
     }
 
@@ -60,7 +63,7 @@ final class PlaybackProducer: @unchecked Sendable {
         while !Task.isCancelled {
             do {
                 let reason: ResolveReason = isFirstResolve
-                    ? .initialLoad
+                    ? initialResolveReason
                     : .retry(attempt: max(1, retryAttempt))
                 isFirstResolve = false
                 let source = try await resolveSource(reason: reason)

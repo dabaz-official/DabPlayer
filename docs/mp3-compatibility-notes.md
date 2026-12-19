@@ -237,7 +237,7 @@ New `ICYMetadataTests` (4 tests) cover:
   normal completion, and no failures.
 
 The existing remote resolver/streaming and decoder Range tests still pass
-through the fixed-length factory path, and the full suite has 50 tests.
+through the fixed-length factory path, and the full suite has 52 tests.
 
 ### Limits
 

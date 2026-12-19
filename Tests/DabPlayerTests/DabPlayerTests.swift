@@ -641,6 +641,116 @@ final class DabPlayerTests: XCTestCase {
         XCTAssertTrue(recorder.failures.isEmpty)
     }
 
+    func testUpcomingPreloadUsesPrefetchResolveReasonOnce() async throws {
+        let expectedA = try decodeReferenceFixture("pair_a_lame.mp3")
+        let player = DabPlayer(configuration: manualConfiguration(), mode: .manualRendering)
+        let recorder = EventRecorder()
+        player.delegate = recorder
+        let reasonsA = ResolverRecorder()
+        let reasonsB = ResolverRecorder()
+        let urlA = TestFixtures.url("pair_a_lame.mp3")
+        let urlB = TestFixtures.url("pair_b_lame.mp3")
+        let entryA = AudioEntry(id: "a", resolver: { reason in
+            reasonsA.record(reason)
+            return .file(url: urlA)
+        })
+        let entryB = AudioEntry(id: "b", resolver: { reason in
+            reasonsB.record(reason)
+            return .file(url: urlB)
+        })
+        player.setQueue([entryA, entryB], startingAt: 0)
+
+        let playingA = await waitUntil {
+            if case .playing(let id) = player.state { return id == "a" }
+            return false
+        }
+        XCTAssertTrue(playingA)
+        let preloaded = await waitUntil(timeout: 5.0) {
+            player.preloadedNextEntryID == "b" && player.hasReadyPreloadedNext
+        }
+        XCTAssertTrue(preloaded)
+        XCTAssertEqual(reasonsA.reasons.count, 1)
+        if case .initialLoad = reasonsA.reasons[0] {
+            // expected active-entry load reason
+        } else {
+            XCTFail("current entry should resolve with initialLoad")
+        }
+        XCTAssertEqual(reasonsB.reasons.count, 1)
+        if case .prefetch = reasonsB.reasons[0] {
+            // expected upcoming-entry preload reason
+        } else {
+            XCTFail("preloaded next entry should resolve with prefetch")
+        }
+
+        let renderedA = try render(player, totalFrames: expectedA.frameCount)
+        XCTAssertEqual(maxAbsDiff(renderedA.left, expectedA.left), 0, accuracy: 1e-6)
+        let playingB = await waitUntil(timeout: 5.0) {
+            if case .playing(let id) = player.state { return id == "b" }
+            return false
+        }
+        XCTAssertTrue(playingB)
+        XCTAssertEqual(reasonsB.reasons.count, 1)
+        XCTAssertEqual(recorder.entryChangeIDs, ["a", "b"])
+        XCTAssertTrue(recorder.failures.isEmpty)
+
+        player.stop(clearQueue: true)
+        XCTAssertEqual(player.state, .stopped)
+    }
+
+    func testPrefetchRetryUsesRetryReasonAndBecomesReady() async throws {
+        let player = DabPlayer(
+            configuration: manualConfiguration(retryPolicy: RetryPolicy(
+                maxRetries: 1,
+                initialDelay: 0.01,
+                maxDelay: 0.01
+            )),
+            mode: .manualRendering
+        )
+        let recorder = EventRecorder()
+        player.delegate = recorder
+        let reasonsB = ResolverRecorder()
+        let urlA = TestFixtures.url("pair_a_lame.mp3")
+        let urlB = TestFixtures.url("pair_b_lame.mp3")
+        let entryA = AudioEntry(id: "a", source: .file(url: urlA))
+        let entryB = AudioEntry(id: "b", resolver: { reason in
+            reasonsB.record(reason)
+            switch reason {
+            case .prefetch:
+                struct PrefetchFailure: Error {}
+                throw PrefetchFailure()
+            case .initialLoad, .retry:
+                return .file(url: urlB)
+            }
+        })
+        player.setQueue([entryA, entryB], startingAt: 0)
+
+        let playingA = await waitUntil {
+            if case .playing(let id) = player.state { return id == "a" }
+            return false
+        }
+        XCTAssertTrue(playingA)
+        let preloaded = await waitUntil(timeout: 5.0) {
+            player.preloadedNextEntryID == "b" && player.hasReadyPreloadedNext
+        }
+        XCTAssertTrue(preloaded)
+        XCTAssertEqual(player.state, .playing(entryID: "a"))
+        XCTAssertEqual(reasonsB.reasons.count, 2)
+        if case .prefetch = reasonsB.reasons[0] {
+            // expected first preload attempt
+        } else {
+            XCTFail("first preload attempt should resolve with prefetch")
+        }
+        if case .retry(let attempt) = reasonsB.reasons[1] {
+            XCTAssertEqual(attempt, 1)
+        } else {
+            XCTFail("prefetch retry should resolve with retry(attempt:)")
+        }
+        XCTAssertTrue(recorder.failures.isEmpty)
+
+        player.stop(clearQueue: true)
+        XCTAssertEqual(player.state, .stopped)
+    }
+
     func testVolumeAndRateClamp() {
         let player = DabPlayer(configuration: manualConfiguration(), mode: .manualRendering)
         XCTAssertEqual(player.volume, 1.0)

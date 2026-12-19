@@ -15,10 +15,10 @@ public enum AudioSource: Sendable, Hashable {
 
 /// Why DabPlayer is asking an entry's resolver for a source.
 public enum ResolveReason: Sendable {
-    /// First load of the entry.
+    /// First load of an entry started as the active entry.
     case initialLoad
-    /// Upcoming-entry prefetch. Phase 1 does not request prefetch yet; the case
-    /// is reserved for Phase 2.
+    /// Upcoming-entry preload before the entry becomes audible. Resolver
+    /// retries after a failed prefetch use `.retry(attempt:)`.
     case prefetch
     /// A retry after a recoverable failure; `attempt` starts at 1.
     case retry(attempt: Int)
