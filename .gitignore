@@ -8,3 +8,4 @@ xcuserdata/
 __pycache__/
 *.pyc
 /docs/known-limitations.local.md
+/docs/dabmusic-host-notes.local.md

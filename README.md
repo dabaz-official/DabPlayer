@@ -37,7 +37,6 @@ DabPlayer owns:
 
 DabPlayer deliberately does not own:
 
-- NetEase login, catalog, song metadata, song URLs, or encryption
 - History, Continue Playing, or a host's layered queue policy
 - lyrics, artwork, SwiftUI views, or design tokens
 - `MPNowPlayingInfoCenter`, remote commands, or audio-session policy
@@ -68,9 +67,8 @@ network buffer -> demuxer -> decoder -> PCM ring buffer -> Deck
 
 - **Deck** is the playback channel abstraction. The first milestone ships one
   active deck; the same boundary later supports a second deck for `DabMix`.
-- **Host boundary:** DabMusic adapts `PlayerEngine` to DabPlayer and keeps its
-  own queue semantics, History threshold, persistence, NetEase URL refresh,
-  lyrics, and Now Playing integration.
+- **Host boundary:** a host app supplies catalog and product state and keeps
+  its own queue policy, persistence, lyrics, and Now Playing integration.
 - **Source boundary:** expiring CDN URLs are resolved through a caller-supplied
   async resolver, so the core never depends on a music service.
 
