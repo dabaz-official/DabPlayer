@@ -2,7 +2,7 @@ import AudioToolbox
 import Foundation
 
 enum PipelineEvent: Sendable {
-    case opened(duration: TimeInterval, isSeekable: Bool, fastSeekUsed: Bool)
+    case opened(duration: TimeInterval, isSeekable: Bool, fastSeekUsed: Bool, source: AudioSource)
     case startupReady
     case retrying(attempt: Int, error: PlayerError, hasStarted: Bool)
     case resumed
@@ -34,6 +34,7 @@ final class PlaybackProducer: @unchecked Sendable {
     private let generation: UInt64
     private let initialResolveReason: ResolveReason
     private let byteSourceFactory: ByteSourceFactory?
+    private let initialSource: AudioSource?
     private let onEvent: @Sendable (PipelineEvent, UInt64) async -> Void
 
     init(
@@ -47,6 +48,7 @@ final class PlaybackProducer: @unchecked Sendable {
         generation: UInt64,
         initialResolveReason: ResolveReason,
         byteSourceFactory: ByteSourceFactory? = nil,
+        initialSource: AudioSource? = nil,
         onEvent: @escaping @Sendable (PipelineEvent, UInt64) async -> Void
     ) {
         self.entry = entry
@@ -63,6 +65,7 @@ final class PlaybackProducer: @unchecked Sendable {
         self.generation = generation
         self.initialResolveReason = initialResolveReason
         self.byteSourceFactory = byteSourceFactory
+        self.initialSource = initialSource
         self.onEvent = onEvent
     }
 
@@ -76,14 +79,23 @@ final class PlaybackProducer: @unchecked Sendable {
         var preferSequentialOnRetry = false
         var pendingInitialStartTime = initialStartTime
         var effectiveStartFrame = startFrame
+        var pendingInitialSource = initialSource
 
         while !Task.isCancelled {
+            var usedCachedSource = false
             do {
-                let reason: ResolveReason = isFirstResolve
-                    ? initialResolveReason
-                    : .retry(attempt: max(1, retryAttempt))
-                isFirstResolve = false
-                let source = try await resolveSource(reason: reason)
+                let source: AudioSource
+                if let cached = pendingInitialSource {
+                    pendingInitialSource = nil
+                    source = cached
+                    usedCachedSource = true
+                } else {
+                    let reason: ResolveReason = isFirstResolve
+                        ? initialResolveReason
+                        : .retry(attempt: max(1, retryAttempt))
+                    isFirstResolve = false
+                    source = try await resolveSource(reason: reason)
+                }
                 let byteSource = try makeByteSource(
                     source,
                     preferSequential: preferSequentialOnRetry
@@ -205,7 +217,8 @@ final class PlaybackProducer: @unchecked Sendable {
                         .opened(
                             duration: openedDuration,
                             isSeekable: openedSeekable,
-                            fastSeekUsed: usedFastSeek
+                            fastSeekUsed: usedFastSeek,
+                            source: source
                         ),
                         generation
                     )
@@ -312,6 +325,11 @@ final class PlaybackProducer: @unchecked Sendable {
             } catch {
                 if Task.isCancelled || error is CancellationError {
                     return
+                }
+                if usedCachedSource {
+                    // A cached seek source can expire; fall through to a
+                    // fresh resolver attempt before counting a retry.
+                    continue
                 }
                 let failure = mapFailure(error)
                 if failure.retryable, retryAttempt < configuration.retryPolicy.maxRetries {

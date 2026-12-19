@@ -12,6 +12,7 @@ private struct ManagedRingState {
     var pendingPaused: Bool
     var seekSettlePending: Bool
     var pendingInitialStartTime: TimeInterval?
+    var resolvedSource: AudioSource?
     var duration: TimeInterval = 0
     var isSeekable = false
     var startupReady = false
@@ -389,7 +390,8 @@ public final class DabPlayer {
             startFrame: targetFrame,
             baseTime: clamped,
             paused: wasPaused,
-            isSeek: true
+            isSeek: true,
+            cachedSource: current.resolvedSource
         )
     }
 
@@ -607,7 +609,8 @@ public final class DabPlayer {
         baseTime: TimeInterval,
         paused: Bool,
         isSeek: Bool,
-        pendingInitialStartTime: TimeInterval? = nil
+        pendingInitialStartTime: TimeInterval? = nil,
+        cachedSource: AudioSource? = nil
     ) {
         resetManagedSessionForNewEntry()
 
@@ -688,7 +691,8 @@ public final class DabPlayer {
             initialStartTime: pendingInitialStartTime,
             generation: token,
             initialResolveReason: .initialLoad,
-            byteSourceFactory: byteSourceFactory
+            byteSourceFactory: byteSourceFactory,
+            initialSource: cachedSource
         ) { [weak self] event, eventToken in
             await self?.handle(event: event, generation: eventToken)
         }
@@ -710,10 +714,11 @@ public final class DabPlayer {
     private func handle(event: PipelineEvent, generation eventToken: UInt64) {
         guard managed[eventToken] != nil else { return }
         switch event {
-        case .opened(let openedDuration, let seekable, let fastSeekUsed):
+        case .opened(let openedDuration, let seekable, let fastSeekUsed, let source):
             guard var state = managed[eventToken] else { return }
             state.duration = max(0, openedDuration)
             state.isSeekable = seekable
+            state.resolvedSource = source
             if let requested = state.pendingInitialStartTime {
                 state.pendingInitialStartTime = nil
                 if state.isSeekable, state.duration > 0 {

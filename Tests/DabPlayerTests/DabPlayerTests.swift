@@ -445,6 +445,54 @@ final class DabPlayerTests: XCTestCase {
         }
     }
 
+    func testSeekReusesResolvedSourceWithoutResolvingAgain() async throws {
+        let fixtureName = "pair_a_lame.mp3"
+        let expected = try decodeReferenceFixture(fixtureName)
+        let player = DabPlayer(configuration: manualConfiguration(), mode: .manualRendering)
+        let recorder = EventRecorder()
+        player.delegate = recorder
+        let engine = try XCTUnwrap(player.engine)
+        let resolverRecorder = ResolverRecorder()
+        let fixtureURL = TestFixtures.url(fixtureName)
+        let entry = AudioEntry(id: "seek-cache", resolver: { reason in
+            resolverRecorder.record(reason)
+            return .file(url: fixtureURL)
+        })
+        player.play(entry)
+        var playing = await waitUntil {
+            if case .playing(let id) = player.state { return id == "seek-cache" }
+            return false
+        }
+        XCTAssertTrue(playing)
+        var buffered = await waitUntil { engine.framesWritten >= 2_048 }
+        XCTAssertTrue(buffered)
+
+        player.seek(to: 0.1)
+        XCTAssertEqual(player.state, .buffering(entryID: "seek-cache"))
+        playing = await waitUntil {
+            if case .playing(let id) = player.state { return id == "seek-cache" }
+            return false
+        }
+        XCTAssertTrue(playing)
+        XCTAssertEqual(resolverRecorder.reasons.count, 1)
+
+        let targetFrame = Int((0.1 * 44_100).rounded())
+        let remainingFrames = expected.frameCount - targetFrame
+        buffered = await waitUntil(timeout: 5.0) {
+            engine.framesWritten >= UInt64(remainingFrames)
+        }
+        XCTAssertTrue(buffered)
+        let rendered = try render(player, totalFrames: remainingFrames)
+        XCTAssertEqual(
+            maxAbsDiff(rendered.left, Array(expected.left[targetFrame..<expected.frameCount])),
+            0,
+            accuracy: 1e-6
+        )
+        let stopped = await waitUntil { player.state == .stopped }
+        XCTAssertTrue(stopped)
+        XCTAssertTrue(recorder.failures.isEmpty)
+    }
+
     func testResolverLocalizedErrorIsPreserved() async throws {
         struct SampleResolverError: LocalizedError {
             var errorDescription: String? { "需要登录后才能播放" }
