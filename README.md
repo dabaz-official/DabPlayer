@@ -139,9 +139,10 @@ device and is not part of the CI suite:
 4. **DabMix** — separate package: dual-deck crossfade, transition policy, and
    later beat-aware AutoMix research.
 
-FLAC is supported through the system AudioToolbox decoder. Ogg Vorbis is
-deferred per [ADR 0002](docs/adr/0002-defer-ogg-vorbis.md). AirPlay renderer
-output needs hardware validation.
+FLAC is decoded through the system AudioToolbox decoder with a bounded
+byte-range seek planner for fixed-block streams. Ogg Vorbis is deferred per
+[ADR 0002](docs/adr/0002-defer-ogg-vorbis.md). AirPlay renderer output needs
+hardware validation.
 
 ## Reference
 

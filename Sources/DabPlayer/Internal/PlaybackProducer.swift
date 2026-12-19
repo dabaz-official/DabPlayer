@@ -83,19 +83,19 @@ final class PlaybackProducer: @unchecked Sendable {
 
                 if resumeFrame > 0,
                    byteSource.isSeekable,
-                   let plan = try MP3SeekPlanner.makePlan(
+                   let plan = try makeWindowedSeekPlan(
                        source: byteSource,
-                       targetOutputFrame: resumeFrame,
-                       outputSampleRate: sampleRate
+                       targetOutputFrame: resumeFrame
                    ) {
                     let windowSource = WindowedByteSource(
                         base: byteSource,
                         startOffset: plan.anchorByteOffset,
-                        prefix: plan.headerPrefix
+                        prefix: plan.headerPrefix,
+                        readCap: plan.windowReadCap
                     )
                     let windowDecoder = try PCMDecoder(
                         source: windowSource,
-                        preferredFileTypeHint: kAudioFileMP3Type
+                        preferredFileTypeHint: plan.fileTypeHint
                     )
                     let windowInfo = try windowDecoder.configure(
                         sampleRate: sampleRate,
@@ -296,6 +296,56 @@ final class PlaybackProducer: @unchecked Sendable {
         }
     }
 
+    private struct WindowedSeekPlan {
+        let anchorByteOffset: Int64
+        let discardFrames: Int64
+        let duration: TimeInterval
+        let totalTrimmedFrames: Int64
+        let headerPrefix: Data
+        let fileTypeHint: AudioFileTypeID
+        let windowReadCap: Int
+    }
+
+    private func makeWindowedSeekPlan(
+        source: any ByteSource,
+        targetOutputFrame: Int64
+    ) throws -> WindowedSeekPlan? {
+        if let plan = try FLACSeekPlanner.makePlan(
+            source: source,
+            targetOutputFrame: targetOutputFrame,
+            outputSampleRate: sampleRate
+        ) {
+            // AudioToolbox's FLAC callback parser requires complete reads up to
+            // its current request size; a capped short read can make it report
+            // zero frames. Its read-ahead stays bounded by the decode path.
+            return WindowedSeekPlan(
+                anchorByteOffset: plan.anchorByteOffset,
+                discardFrames: plan.discardFrames,
+                duration: plan.duration,
+                totalTrimmedFrames: plan.totalTrimmedFrames,
+                headerPrefix: plan.headerPrefix,
+                fileTypeHint: kAudioFileFLACType,
+                windowReadCap: Int.max
+            )
+        }
+        if let plan = try MP3SeekPlanner.makePlan(
+            source: source,
+            targetOutputFrame: targetOutputFrame,
+            outputSampleRate: sampleRate
+        ) {
+            return WindowedSeekPlan(
+                anchorByteOffset: plan.anchorByteOffset,
+                discardFrames: plan.discardFrames,
+                duration: plan.duration,
+                totalTrimmedFrames: plan.totalTrimmedFrames,
+                headerPrefix: plan.headerPrefix,
+                fileTypeHint: kAudioFileMP3Type,
+                windowReadCap: 8_192
+            )
+        }
+        return nil
+    }
+
     private func resolveSource(reason: ResolveReason) async throws -> AudioSource {
         if let resolver = entry.resolver {
             do {
@@ -363,7 +413,7 @@ final class PlaybackProducer: @unchecked Sendable {
         if let failure = error as? PlaybackFailure {
             return failure
         }
-        if error is MP3SeekPlannerError {
+        if error is MP3SeekPlannerError || error is FLACSeekPlannerError {
             return PlaybackFailure(
                 playerError: PlayerError(
                     code: .network,

@@ -89,6 +89,55 @@ final class DecoderTests: XCTestCase {
         }
     }
 
+    func testHighResolution24BitAndStereoFLACDecode() throws {
+        let hiresSource = try FileByteSource(url: TestFixtures.url("hires_96k_24bit.flac"))
+        let native = try PCMDecoder(source: hiresSource)
+        let nativeInfo = try native.configure(sampleRate: 96_000)
+        XCTAssertTrue(nativeInfo.isSeekable)
+        XCTAssertEqual(nativeInfo.duration, 2.0, accuracy: 1e-6)
+        let nativePCM = try decodeAll(native)
+        XCTAssertEqual(nativePCM.frameCount, 192_000)
+        XCTAssertEqual(nativePCM.left, nativePCM.right)
+        let nativePeak = nativePCM.left.reduce(Float(0)) { max($0, abs($1)) }
+        XCTAssertGreaterThan(nativePeak, 0)
+
+        let resampled = try PCMDecoder(source: hiresSource)
+        let resampledInfo = try resampled.configure(sampleRate: 48_000)
+        XCTAssertEqual(resampledInfo.duration, 2.0, accuracy: 1e-6)
+        let resampledPCM = try decodeAll(resampled)
+        XCTAssertEqual(resampledPCM.frameCount, 96_000)
+        XCTAssertEqual(resampledPCM.left, resampledPCM.right)
+        let resampledPeak = resampledPCM.left.reduce(Float(0)) { max($0, abs($1)) }
+        XCTAssertGreaterThan(resampledPeak, 0)
+
+        let stereoSource = try FileByteSource(url: TestFixtures.url("stereo_pan.flac"))
+        let stereo = try PCMDecoder(source: stereoSource)
+        let stereoInfo = try stereo.configure(sampleRate: 44_100)
+        XCTAssertEqual(stereoInfo.duration, 4.0, accuracy: 1e-6)
+        let stereoPCM = try decodeAll(stereo)
+        XCTAssertEqual(stereoPCM.frameCount, 176_400)
+        XCTAssertNotEqual(stereoPCM.left, stereoPCM.right)
+        let stereoPeak = stereoPCM.left.reduce(Float(0)) { max($0, abs($1)) }
+        XCTAssertGreaterThan(stereoPeak, 0)
+    }
+
+    func testResampledSystemSeekUsesFileTimeline() throws {
+        let source = try FileByteSource(url: TestFixtures.url("markers_3s.flac"))
+        let decoder = try PCMDecoder(source: source)
+        _ = try decoder.configure(sampleRate: 48_000)
+        try decoder.seek(toFrame: 72_000) // 1.5 s output, marker burst at 1.5 s
+        var left = [Float](repeating: 0, count: 1_024)
+        var right = [Float](repeating: 0, count: 1_024)
+        let count = try left.withUnsafeMutableBufferPointer { lb in
+            try right.withUnsafeMutableBufferPointer { rb in
+                try decoder.readPlanar(maxFrames: 1_024, left: lb.baseAddress!, right: rb.baseAddress!)
+            }
+        }
+        XCTAssertGreaterThan(count, 0)
+        let peak = left[0..<count].reduce(Float(0)) { max($0, abs($1)) }
+        XCTAssertGreaterThan(peak, 0)
+    }
+
     private func decodeAll(_ decoder: PCMDecoder) throws -> StereoSamples {
         var left = [Float](repeating: 0, count: 4_096)
         var right = [Float](repeating: 0, count: 4_096)

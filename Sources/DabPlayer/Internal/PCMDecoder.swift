@@ -84,6 +84,8 @@ final class PCMDecoder {
     private let fileID: AudioFileID
     private let extFile: ExtAudioFileRef
     private var isSeekableStorage = true
+    private var fileSampleRate: Double = 0
+    private var clientSampleRate: Double = 0
 
     init(source: any ByteSource, preferredFileTypeHint: AudioFileTypeID? = nil) throws {
         var openedFile: AudioFileID?
@@ -141,6 +143,17 @@ final class PCMDecoder {
         guard sampleRate > 0 else {
             throw PCMDecoderError.invalidSampleRate
         }
+        clientSampleRate = sampleRate
+        var fileFormat = AudioStreamBasicDescription()
+        var fileFormatSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        if AudioFileGetProperty(
+            fileID,
+            kAudioFilePropertyDataFormat,
+            &fileFormatSize,
+            &fileFormat
+        ) == noErr, fileFormat.mSampleRate > 0 {
+            fileSampleRate = fileFormat.mSampleRate
+        }
         // Non-interleaved Float32 stereo: one buffer per channel.
         var clientFormat = AudioStreamBasicDescription(
             mSampleRate: sampleRate,
@@ -184,18 +197,10 @@ final class PCMDecoder {
             // FileLengthFrames is reported in the file's native sample rate;
             // scale it onto the client output timeline when resampling.
             var outputFrames = lengthFrames
-            var fileFormat = AudioStreamBasicDescription()
-            var fileFormatSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
-            if AudioFileGetProperty(
-                fileID,
-                kAudioFilePropertyDataFormat,
-                &fileFormatSize,
-                &fileFormat
-            ) == noErr,
-               fileFormat.mSampleRate > 0,
-               abs(fileFormat.mSampleRate - sampleRate) > 1e-6 {
+            if fileSampleRate > 0,
+               abs(fileSampleRate - sampleRate) > 1e-6 {
                 outputFrames = Int64(
-                    (Double(lengthFrames) * sampleRate / fileFormat.mSampleRate).rounded()
+                    (Double(lengthFrames) * sampleRate / fileSampleRate).rounded()
                 )
             }
             duration = Double(outputFrames) / sampleRate
@@ -219,7 +224,19 @@ final class PCMDecoder {
         guard frame >= 0 else {
             throw PCMDecoderError.seekFailed(kAudioFileInvalidPacketOffsetError)
         }
-        let status = ExtAudioFileSeek(extFile, frame)
+        // ExtAudioFileSeek takes a position in the file's native sample-rate
+        // frames even when the client format is resampled.
+        let nativeFrame: Int64
+        if fileSampleRate > 0,
+           clientSampleRate > 0,
+           abs(fileSampleRate - clientSampleRate) > 1e-6 {
+            nativeFrame = Int64(
+                (Double(frame) * fileSampleRate / clientSampleRate).rounded()
+            )
+        } else {
+            nativeFrame = frame
+        }
+        let status = ExtAudioFileSeek(extFile, nativeFrame)
         guard status == noErr else {
             isSeekableStorage = false
             throw PCMDecoderError.seekFailed(status)

@@ -333,7 +333,7 @@ enum HTTPRemoteByteSourceFactory {
 }
 
 /// Maps a window starting at `startOffset` of another byte source onto a new
-/// zero-based stream. Used for byte-range MP3 seek windows.
+/// zero-based stream. Used for byte-range MP3/FLAC seek windows.
 final class WindowedByteSource: ByteSource, @unchecked Sendable {
     private let base: any ByteSource
     private let startOffset: Int64
