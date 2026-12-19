@@ -59,8 +59,10 @@
 - `testFacadeFLACSeekMatchesReferencePCM` seeks a playing FLAC entry to 0.25 s
   and compares the rendered remainder exactly with reference frames 11,025 to
   the end.
-- The full local suite has 58 tests; `ThreadSanitizer` and the generic iOS
-  Simulator build remain unchanged.
+- The default local suite has 58 hardware-independent tests plus 6 opt-in
+  macOS real-time tests that are skipped unless
+  `DABPLAYER_MAC_REALTIME_VALIDATION=1` is set (`Executed 64 tests, with 6
+  skipped`); `ThreadSanitizer` and the generic iOS Simulator build pass.
 
 ## Limits
 

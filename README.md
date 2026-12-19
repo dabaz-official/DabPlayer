@@ -90,6 +90,8 @@ network buffer -> demuxer -> decoder -> PCM ring buffer -> Deck
   `assumeEncoderDelay` contract and compatibility follow-ups
 - [`docs/flac-support.md`](docs/flac-support.md) — FLAC decoding, playback,
   seek, and verification notes
+- [`docs/macos-realtime-validation.md`](docs/macos-realtime-validation.md) —
+  recorded macOS hardware real-time validation results and remaining limits
 - [`docs/adr/0001-foundation.md`](docs/adr/0001-foundation.md) — architecture
   decision: standalone native streaming core with host-owned product state
 - [`docs/adr/0002-defer-ogg-vorbis.md`](docs/adr/0002-defer-ogg-vorbis.md) —
@@ -112,6 +114,13 @@ Simulator compile):
 Pass individual steps (`build`, `test`, `tsan`, `ios`) to run a subset. The
 GitHub Actions workflow targets a self-hosted macOS runner and invokes this
 same script.
+
+Optional hardware-backed macOS audio validation uses the real default output
+device and is not part of the CI suite:
+
+```sh
+./Scripts/macos-realtime-validate.sh
+```
 
 ## Roadmap
 
