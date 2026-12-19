@@ -110,10 +110,11 @@ Full suite currently has 34 tests.
 - AirPlay 2 evaluation is architecture-level only (see below); no AirPlay 2
   hardware/device route validation, latency measurement, or multi-route test was
   possible in this environment.
-- FLAC/Ogg support remains deferred. The MP3 compatibility follow-ups
-  (`assumeEncoderDelay`, VBR/resampled byte-range seek, and sequential ICY
-  streaming/metadata events) are implemented for their documented fixture and
-  local-HTTP scope; see
+- FLAC support is implemented through the system AudioToolbox decoder; see
+  [`flac-support.md`](flac-support.md). Ogg Vorbis support remains deferred.
+  The MP3 compatibility follow-ups (`assumeEncoderDelay`, VBR/resampled
+  byte-range seek, and sequential ICY streaming/metadata events) are
+  implemented for their documented fixture and local-HTTP scope; see
   [`mp3-compatibility-notes.md`](mp3-compatibility-notes.md).
 
 ## AirPlay 2 renderer evaluation (architecture-level)

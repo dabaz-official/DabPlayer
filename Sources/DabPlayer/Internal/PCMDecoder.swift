@@ -92,7 +92,7 @@ final class PCMDecoder {
         // Let AudioFile detect the container from the bytes; fall back to common
         // container hints if the generic path fails.
         let hints = preferredFileTypeHint.map { [$0] }
-            ?? [AudioFileTypeID(0), kAudioFileMPEG4Type, kAudioFileMP3Type]
+            ?? [AudioFileTypeID(0), kAudioFileMPEG4Type, kAudioFileMP3Type, kAudioFileFLACType]
         for hint in hints {
             let candidateContext = DecoderCallbackContext(source: source)
             var candidateFile: AudioFileID?

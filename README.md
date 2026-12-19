@@ -6,7 +6,7 @@ output; catalog, metadata, queue policy, persistence, and UI stay in the host
 app.
 
 > **Status:** Phase 3 in progress. The production package at the repository
-> root implements the single-entry core — local/remote MP3 and AAC/M4A
+> root implements the single-entry core — local/remote MP3, AAC/M4A, and FLAC
 > decoding, bounded Range streaming, buffering, pause/resume, seek,
 > volume/rate, ordered state/progress events, resolver/retry/cancellation —
 > preloaded gapless queue transitions with atomic ring handoff, loop modes,
@@ -88,6 +88,8 @@ network buffer -> demuxer -> decoder -> PCM ring buffer -> Deck
   tap implementation notes and limits
 - [`docs/mp3-compatibility-notes.md`](docs/mp3-compatibility-notes.md) — MP3
   `assumeEncoderDelay` contract and compatibility follow-ups
+- [`docs/flac-support.md`](docs/flac-support.md) — FLAC decoding, playback,
+  seek, and verification notes
 - [`docs/adr/0001-foundation.md`](docs/adr/0001-foundation.md) — architecture
   decision: standalone native streaming core with host-owned product state
 - [`docs/design-review-risks.md`](docs/design-review-risks.md) — risks and
@@ -123,8 +125,9 @@ same script.
 4. **DabMix** — separate package: dual-deck crossfade, transition policy, and
    later beat-aware AutoMix research.
 
-Formats beyond MP3/AAC/M4A (FLAC, then Ogg Vorbis) and AirPlay renderer output
-are evaluated after the core is stable.
+FLAC is supported through the system AudioToolbox decoder; Ogg Vorbis still
+needs a separate third-party codec ADR. AirPlay renderer output needs hardware
+validation.
 
 ## Reference
 

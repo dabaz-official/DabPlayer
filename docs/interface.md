@@ -3,10 +3,11 @@
 > **Status:** Phase 3 implementation draft. The single-entry core, preloaded
 > gapless linear queue transitions, bounded byte-range MP3 seek (CBR/VBR,
 > matching-rate and resampled output), sequential ICY HTTP streaming with
-> metadata events, built-in parametric equalizer, custom effect units,
-> mixed-output audio tap, and iOS interruption/route-change coordinator are
-> implemented; device-level real-time validation and the remaining questions
-> below are follow-ups. Exact Swift spelling and defaults may change.
+> metadata events, FLAC decoding/playback/seek, built-in parametric equalizer,
+> custom effect units, mixed-output audio tap, and iOS interruption/route-change
+> coordinator are implemented; device-level real-time validation and the
+> remaining questions below are follow-ups. Exact Swift spelling and defaults
+> may change.
 
 ## Design rules
 
@@ -196,6 +197,10 @@ public protocol DabPlayerDelegate: AnyObject {
   is not part of DabPlayer and belongs to `DabMix`.
 - The current entry's `currentEntryChanged` and queue index update occur at the
   audible boundary, aligned with what the user hears.
+- Supported formats are MP3 (MPEG Layer III), AAC/M4A, and native `.flac`
+  through system AudioToolbox. FLAC uses STREAMINFO valid-frame trimming and
+  `ExtAudioFileSeek` (see [`flac-support.md`](flac-support.md)); Ogg Vorbis is
+  not supported.
 - Trim metadata is used when present. Streams without metadata use exact
   trimming only when the host opts into the documented assumption policy.
 - Seeking is format-dependent; `isSeekable` reports the current entry's
@@ -207,7 +212,10 @@ public protocol DabPlayerDelegate: AnyObject {
   and `Xing` VBR MP3 at matching or resampled integer output sample rates;
   metadata-less/untagged MP3, unlocatable VBR anchors, and non-integer output
   rates fall back to the system callback seek (which scans compressed bytes
-  forward).
+  forward). Native `.flac` files use the system AudioToolbox FLAC decoder,
+  preserve STREAMINFO valid-frame trimming, support local/remote Range
+  playback and `ExtAudioFileSeek`, and use the existing fixed-length block
+  cache rather than a custom byte-range seek planner.
 - **Phase 2 status:** single-entry trimming/decoding and queue joins are
   frame-accurate through AudioToolbox. The next entry is preloaded into a
   second bounded ring and the render callback atomically switches from the
@@ -452,7 +460,8 @@ Still open for later phases:
   above; the VBR/resampled byte-range seek planner is implemented for
   tagged `Xing`/`Info` streams, while metadata-less MP3 and ambiguous VBR
   anchors still fall back to the scanned callback seek.
-- Which format needs its own demux path (FLAC, Ogg Vorbis) and whether it stays
-  in the core or an optional product.
+- FLAC is implemented through AudioToolbox (see
+  [`flac-support.md`](flac-support.md)); Ogg Vorbis still needs a separate
+  third-party codec decision/ADR and may stay optional.
 - `rate` lives in the core facade (0.25...4.0, via `AVAudioUnitTimePitch` when
   not 1.0); device/effects validation remains.

@@ -8,7 +8,9 @@ final class DecoderTests: XCTestCase {
             ("pair_b_lame.mp3", 22_050, 0.5),
             ("pair_a.m4a", 22_050, 0.5),
             ("pair_b.m4a", 22_050, 0.5),
+            ("pair_a.flac", 22_050, 0.5),
             ("markers_3s_end_moov.m4a", 132_300, 3.0),
+            ("markers_3s.flac", 132_300, 3.0),
         ]
         for testCase in cases {
             let source = try FileByteSource(url: TestFixtures.url(testCase.name))
@@ -30,7 +32,9 @@ final class DecoderTests: XCTestCase {
         let cases: [(name: String, frames: Int)] = [
             ("pair_a_lame.mp3", 22_050),
             ("pair_a.m4a", 22_050),
+            ("pair_a.flac", 22_050),
             ("markers_3s_end_moov.m4a", 132_300),
+            ("markers_3s.flac", 132_300),
         ]
         for testCase in cases {
             let source = try HTTPRangeByteSource(
@@ -53,7 +57,9 @@ final class DecoderTests: XCTestCase {
         let cases: [(name: String, target: Int64)] = [
             ("pair_a_lame.mp3", 11_025),
             ("pair_a.m4a", 11_025),
+            ("pair_a.flac", 11_025),
             ("markers_3s_end_moov.m4a", 33_075),
+            ("markers_3s.flac", 33_075),
         ]
         for testCase in cases {
             let reference = try decodeReferenceFixture(testCase.name)

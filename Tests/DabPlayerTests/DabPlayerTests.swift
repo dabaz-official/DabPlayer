@@ -44,7 +44,7 @@ final class DabPlayerTests: XCTestCase {
     }
 
     func testLocalMP3AndM4APlaybackThroughManualRendering() async throws {
-        let cases = ["pair_a_lame.mp3", "pair_a.m4a"]
+        let cases = ["pair_a_lame.mp3", "pair_a.m4a", "pair_a.flac"]
         for fixtureName in cases {
             let expected = try decodeReferenceFixture(fixtureName)
             let player = DabPlayer(configuration: manualConfiguration(), mode: .manualRendering)
@@ -105,7 +105,9 @@ final class DabPlayerTests: XCTestCase {
         let cases: [(name: String, target: TimeInterval)] = [
             ("pair_a_lame.mp3", 1.0),
             ("pair_a.m4a", 1.0),
+            ("pair_a.flac", 1.0),
             ("markers_3s_end_moov.m4a", 4.0),
+            ("markers_3s.flac", 4.0),
         ]
         for testCase in cases {
             let expected = try decodeReferenceFixture(testCase.name)
@@ -749,6 +751,86 @@ final class DabPlayerTests: XCTestCase {
 
         player.stop(clearQueue: true)
         XCTAssertEqual(player.state, .stopped)
+    }
+
+    func testFLACGaplessQueueJoinIsSampleAccurate() async throws {
+        let expectedA = try decodeReferenceFixture("pair_a.flac")
+        let expectedB = try decodeReferenceFixture("pair_b.flac")
+        let player = DabPlayer(configuration: manualConfiguration(), mode: .manualRendering)
+        let recorder = EventRecorder()
+        player.delegate = recorder
+        let engine = try XCTUnwrap(player.engine)
+        let entryA = AudioEntry(id: "flac-a", source: .file(url: TestFixtures.url("pair_a.flac")))
+        let entryB = AudioEntry(id: "flac-b", source: .file(url: TestFixtures.url("pair_b.flac")))
+        player.setQueue([entryA, entryB], startingAt: 0)
+
+        let playingA = await waitUntil {
+            if case .playing(let id) = player.state { return id == "flac-a" }
+            return false
+        }
+        XCTAssertTrue(playingA)
+        let preloaded = await waitUntil(timeout: 5.0) { player.hasReadyPreloadedNext }
+        XCTAssertTrue(preloaded)
+
+        let expectedLeft = expectedA.left + expectedB.left
+        let expectedRight = expectedA.right + expectedB.right
+        var renderedLeft: [Float] = []
+        var renderedRight: [Float] = []
+        while renderedLeft.count < expectedLeft.count {
+            let remaining = expectedLeft.count - renderedLeft.count
+            let chunk = try engine.renderOffline(maxFrames: min(4_096, remaining))
+            renderedLeft.append(contentsOf: chunk.left)
+            renderedRight.append(contentsOf: chunk.right)
+        }
+        XCTAssertEqual(renderedLeft, expectedLeft)
+        XCTAssertEqual(renderedRight, expectedRight)
+
+        let stopped = await waitUntil(timeout: 5.0) { player.state == .stopped }
+        XCTAssertTrue(stopped)
+        XCTAssertEqual(recorder.entryChangeIDs, ["flac-a", "flac-b", nil])
+        XCTAssertEqual(recorder.queueEndedCount, 1)
+        XCTAssertTrue(recorder.failures.isEmpty)
+    }
+
+    func testFacadeFLACSeekMatchesReferencePCM() async throws {
+        let expected = try decodeReferenceFixture("pair_a.flac")
+        let player = DabPlayer(configuration: manualConfiguration(), mode: .manualRendering)
+        let recorder = EventRecorder()
+        player.delegate = recorder
+        let engine = try XCTUnwrap(player.engine)
+        player.play(AudioEntry(id: "flac-seek", source: .file(url: TestFixtures.url("pair_a.flac"))))
+
+        let playing = await waitUntil {
+            if case .playing(let id) = player.state { return id == "flac-seek" }
+            return false
+        }
+        XCTAssertTrue(playing)
+        let buffered = await waitUntil {
+            engine.framesWritten >= UInt64(expected.frameCount)
+        }
+        XCTAssertTrue(buffered)
+
+        let targetFrame = 11_025
+        player.seek(to: Double(targetFrame) / 44_100)
+        XCTAssertEqual(player.state, .buffering(entryID: "flac-seek"))
+        let afterSeek = await waitUntil(timeout: 5.0) {
+            if case .playing(let id) = player.state { return id == "flac-seek" }
+            return false
+        }
+        XCTAssertTrue(afterSeek)
+        let remaining = expected.frameCount - targetFrame
+        let seekBuffered = await waitUntil(timeout: 5.0) {
+            engine.framesWritten >= UInt64(remaining)
+        }
+        XCTAssertTrue(seekBuffered)
+        let rendered = try render(player, totalFrames: remaining)
+        XCTAssertEqual(rendered.left, Array(expected.left[targetFrame..<expected.frameCount]))
+        XCTAssertEqual(rendered.right, Array(expected.right[targetFrame..<expected.frameCount]))
+
+        let stopped = await waitUntil(timeout: 5.0) { player.state == .stopped }
+        XCTAssertTrue(stopped)
+        XCTAssertEqual(recorder.queueEndedCount, 1)
+        XCTAssertTrue(recorder.failures.isEmpty)
     }
 
     func testVolumeAndRateClamp() {

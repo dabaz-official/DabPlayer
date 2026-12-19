@@ -249,8 +249,8 @@ New `ICYMetadataTests` (6 tests) cover:
   cancels cleanly with no late failure, queue-ended event, or state change.
 
 The existing remote resolver/streaming and decoder Range tests still pass
-through the fixed-length factory path, and the full suite has 56 tests
-(including the new `ConcurrencyTests` suite).
+through the fixed-length factory path, and the full suite has 58 tests
+(including the `ConcurrencyTests` suite and FLAC fixtures).
 
 ### Limits
 
