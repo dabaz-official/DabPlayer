@@ -27,6 +27,9 @@ its git tag.
   running audio graph instead of stopping and rebuilding `AVAudioEngine`. A
   stale cached source or byte source falls back to fresh resolution/opening
   before any retry budget is consumed.
+- Remote HTTP Range sources use the production factory's four-block coalesced
+  reads (32 KiB per request with an 8 KiB block size) while keeping the bounded
+  LRU block cache, reducing round trips for streaming and seeking.
 
 ## 1.0.0 - 2026-12-19
 

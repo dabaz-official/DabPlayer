@@ -134,6 +134,7 @@ final class HTTPRangeByteSource: ByteSource, @unchecked Sendable {
     private let headers: [String: String]
     private let blockSize: Int
     private let maxCachedBlocks: Int
+    private let fetchChunkBlocks: Int
     private let lock = NSLock()
     private var blocks: [Int64: Data] = [:]
     private var cacheOrder: [Int64] = []
@@ -147,6 +148,7 @@ final class HTTPRangeByteSource: ByteSource, @unchecked Sendable {
         headers: [String: String],
         blockSize: Int = 8_192,
         maxCachedBlocks: Int = 16,
+        fetchChunkBlocks: Int = 1,
         preflight: HTTPResponse? = nil
     ) throws {
         guard blockSize > 0, maxCachedBlocks > 0 else {
@@ -156,6 +158,7 @@ final class HTTPRangeByteSource: ByteSource, @unchecked Sendable {
         self.headers = headers
         self.blockSize = blockSize
         self.maxCachedBlocks = maxCachedBlocks
+        self.fetchChunkBlocks = min(max(1, fetchChunkBlocks), maxCachedBlocks)
         self.cacheCapacityBytes = blockSize * maxCachedBlocks
 
         let headResponse: HTTPResponse
@@ -238,8 +241,16 @@ final class HTTPRangeByteSource: ByteSource, @unchecked Sendable {
         }
         lock.unlock()
 
-        let start = index * Int64(blockSize)
-        let last = min(start + Int64(blockSize) - 1, size - 1)
+        let firstBlock = fetchChunkBlocks > 1
+            ? (index / Int64(fetchChunkBlocks)) * Int64(fetchChunkBlocks)
+            : index
+        var lastBlock = firstBlock + Int64(fetchChunkBlocks) - 1
+        let totalBlocks = (size + Int64(blockSize) - 1) / Int64(blockSize)
+        if lastBlock >= totalBlocks {
+            lastBlock = totalBlocks - 1
+        }
+        let start = firstBlock * Int64(blockSize)
+        let last = min((lastBlock + 1) * Int64(blockSize) - 1, size - 1)
         let response = try HTTPRangeClient.fetch(
             url: url,
             headers: headers,
@@ -272,9 +283,41 @@ final class HTTPRangeByteSource: ByteSource, @unchecked Sendable {
             throw ByteSourceError.truncatedBody(expected: expectedCount, actual: body.count)
         }
 
+        var requested: Data?
+        var chunkBlocks: [(Int64, Data)] = []
+        if fetchChunkBlocks > 1 {
+            let byteCount = Int64(body.count)
+            var blockIndex = firstBlock
+            var cursor = 0
+            while byteCount - Int64(cursor) > 0 {
+                let blockStart = (blockIndex - firstBlock) * Int64(blockSize)
+                guard blockStart < byteCount else { break }
+                let blockEnd = min(blockStart + Int64(blockSize), byteCount)
+                let slice = body.subdata(in: Int(blockStart)..<Int(blockEnd))
+                chunkBlocks.append((blockIndex, slice))
+                if blockIndex == index {
+                    requested = slice
+                }
+                blockIndex += 1
+                cursor = Int(blockEnd)
+            }
+        } else {
+            requested = body
+        }
+
         lock.lock()
-        blocks[index] = body
-        cacheOrder.append(index)
+        if fetchChunkBlocks > 1 {
+            for (blockIndex, block) in chunkBlocks {
+                blocks[blockIndex] = block
+                if let position = cacheOrder.firstIndex(of: blockIndex) {
+                    cacheOrder.remove(at: position)
+                }
+                cacheOrder.append(blockIndex)
+            }
+        } else {
+            blocks[firstBlock] = body
+            cacheOrder.append(firstBlock)
+        }
         while cacheOrder.count > maxCachedBlocks {
             let evicted = cacheOrder.removeFirst()
             blocks.removeValue(forKey: evicted)
@@ -282,7 +325,7 @@ final class HTTPRangeByteSource: ByteSource, @unchecked Sendable {
         fetchedPayloadBytesStorage += body.count
         payloadRequestsStorage += 1
         lock.unlock()
-        return body
+        return requested ?? body
     }
 }
 
@@ -305,6 +348,7 @@ enum HTTPRemoteByteSourceFactory {
         headers: [String: String],
         blockSize: Int = 8_192,
         maxCachedBlocks: Int = 16,
+        fetchChunkBlocks: Int = 4,
         preferSequential: Bool = false
     ) throws -> any ByteSource {
         let icyHeaders = headersRequestingICYMetadata(headers)
@@ -327,6 +371,7 @@ enum HTTPRemoteByteSourceFactory {
             headers: headers,
             blockSize: blockSize,
             maxCachedBlocks: maxCachedBlocks,
+            fetchChunkBlocks: fetchChunkBlocks,
             preflight: headResponse
         )
     }
