@@ -57,6 +57,9 @@ final class PlaybackEngine: @unchecked Sendable {
     private var manualModeEnabled = false
     private var rateStorage: Float = 1.0
     private var volumeStorage: Float = 1.0
+    private var configurationObserver: NSObjectProtocol?
+    private var shouldBeRunning = false
+    private var routeRestartGeneration: UInt64 = 0
 
     init(sampleRate: Double?, mode: PlaybackEngineMode) throws {
         self.isManualRendering = mode == .manualRendering
@@ -81,13 +84,27 @@ final class PlaybackEngine: @unchecked Sendable {
         self.format = format
         self.sampleRate = resolvedSampleRate
         self.router = router
+        configurationObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: nil
+        ) { [weak self] _ in
+            DispatchQueue.main.async { [weak self] in
+                self?.handleConfigurationChange()
+            }
+        }
     }
 
     deinit {
+        if let configurationObserver {
+            NotificationCenter.default.removeObserver(configurationObserver)
+        }
         engine.stop()
     }
 
     func activate(ring: PCMRingBuffer) throws {
+        shouldBeRunning = false
+        routeRestartGeneration &+= 1
         engine.stop()
         disconnectGraphConnections()
         if let oldNode = sourceNode {
@@ -216,7 +233,8 @@ final class PlaybackEngine: @unchecked Sendable {
 
     private func rewireGraphPreservingState() {
         guard sourceNode != nil else { return }
-        let wasRunning = engine.isRunning
+        routeRestartGeneration &+= 1
+        let wasRunning = engine.isRunning || shouldBeRunning
         if wasRunning {
             engine.stop()
         }
@@ -225,19 +243,29 @@ final class PlaybackEngine: @unchecked Sendable {
         engine.mainMixerNode.outputVolume = volumeStorage
         engine.prepare()
         if wasRunning {
-            try? engine.start()
+            do {
+                try engine.start()
+                shouldBeRunning = true
+            } catch {
+                shouldBeRunning = false
+            }
+        } else {
+            shouldBeRunning = false
         }
     }
 
     func start() throws {
         do {
             try engine.start()
+            shouldBeRunning = true
         } catch {
             throw PlaybackEngineError.engineStartFailed(String(describing: error))
         }
     }
 
     func pause() {
+        shouldBeRunning = false
+        routeRestartGeneration &+= 1
         engine.pause()
     }
 
@@ -246,7 +274,42 @@ final class PlaybackEngine: @unchecked Sendable {
     }
 
     func stop() {
+        shouldBeRunning = false
+        routeRestartGeneration &+= 1
         engine.stop()
+    }
+
+    /// The system stops an `AVAudioEngine` and posts a configuration-change
+    /// notification when the default output route or its sample rate changes.
+    /// If playback was intended to be running, restart the engine on the new
+    /// route; output-node rate conversion handles a hardware rate change while
+    /// the source graph keeps its configured PCM format.
+    private func handleConfigurationChange() {
+        guard shouldBeRunning, sourceNode != nil, !engine.isRunning else { return }
+        routeRestartGeneration &+= 1
+        attemptRouteRestart(generation: routeRestartGeneration, attempt: 0)
+    }
+
+    private func attemptRouteRestart(generation: UInt64, attempt: Int) {
+        let delay: TimeInterval = attempt == 0 ? 0.05 : 0.1
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self,
+                  self.shouldBeRunning,
+                  !self.engine.isRunning,
+                  self.routeRestartGeneration == generation,
+                  self.sourceNode != nil
+            else {
+                return
+            }
+            self.engine.prepare()
+            do {
+                try self.engine.start()
+            } catch {
+                if attempt < 20 {
+                    self.attemptRouteRestart(generation: generation, attempt: attempt + 1)
+                }
+            }
+        }
     }
 
     func setVolume(_ value: Float) {

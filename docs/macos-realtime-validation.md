@@ -4,8 +4,10 @@
   Bluetooth AirPods Pro output route on this host
 - **Date:** 2026-12-19
 - **Scope:** hardware-backed `AVAudioEngine` real-time playback, pause/resume,
-  seek, gapless entry timing, effects/tap/rate smoke, and local-HTTP remote
-  playback on macOS. iOS device and AirPlay validation are separate future work.
+  seek, gapless entry timing, effects/tap/rate smoke, local-HTTP remote
+  playback, mid-playback output-route switching, and stereo/spatial-audio
+  behavior on macOS. iOS device and AirPlay validation are separate future
+  work.
 
 ## Host and command
 
@@ -28,14 +30,15 @@
 The script prints `sw_vers`, architecture, `system_profiler SPAudioDataType`,
 sets `DABPLAYER_MAC_REALTIME_VALIDATION=1`, and runs
 `swift test --filter MacRealtimeValidationTests`. Without the environment
-variable those six tests are skipped by default so the normal automated suite
-stays hardware-independent.
+variable those eight tests are skipped by default so the normal automated
+suite stays hardware-independent.
 
-## Results — built-in speakers (44.1 kHz, representative run)
+## Results — built-in speakers (44.1 kHz, baseline run)
 
-All six hardware-backed tests passed with 0 failures and no `PlayerError`
-events. Payload output was audible on the built-in speakers during the run
-(levels were not calibrated or recorded externally).
+The six baseline hardware-backed tests passed with 0 failures and no
+`PlayerError` events. Payload output was audible on the built-in speakers
+during the run (levels were not calibrated or recorded externally). The
+route-switch and stereo-pan probes below were added after this baseline run.
 
 | Check | Measured result |
 |---|---|
@@ -46,11 +49,11 @@ events. Payload output was audible on the built-in speakers during the run
 | Effects/tap/rate real-time smoke (`markers_3s.flac`) | live non-structural EQ band update remained playing; `rate` 1.25 → 1.0 structural graph rewire remained playing; tap delivered 10 callbacks / 44,100 frames / peak 0.399; no failures |
 | Local-HTTP remote FLAC (`pair_a.flac`, server throttled to 32,000 B/s) | start-to-playing 282.4 ms; total wall 0.905 s; reported duration 0.5 s; `queueEnded` once; no failures |
 
-## Results — Bluetooth AirPods Pro (48 kHz, representative run)
+## Results — Bluetooth AirPods Pro (48 kHz, baseline run)
 
-All six hardware-backed tests passed with 0 failures and no `PlayerError`
-events on the Bluetooth route. The player automatically used 48,000 Hz output
-from the Bluetooth default device.
+The six baseline hardware-backed tests passed with 0 failures and no
+`PlayerError` events on the Bluetooth route. The player automatically used
+48,000 Hz output from the Bluetooth default device.
 
 | Check | Measured result |
 |---|---|
@@ -60,6 +63,61 @@ from the Bluetooth default device.
 | Gapless two-entry FLAC queue (`pair_a.flac` → `pair_b.flac`, 0.5 s each) | entry-change event delta 0.604 s (0.5 s audio boundary + one ~125 ms reconciliation tick); first-entry event to stopped 1.046 s; launch to stopped 1.077 s; `queueEnded` once |
 | Effects/tap/rate real-time smoke (`markers_3s.flac`) | live non-structural EQ band update remained playing; `rate` 1.25 → 1.0 structural graph rewire remained playing; tap delivered 10 callbacks / 48,000 frames / peak 0.399; no failures |
 | Local-HTTP remote FLAC (`pair_a.flac`, server throttled to 32,000 B/s) | start-to-playing 297.9 ms; total wall 0.922 s; reported duration 0.5 s; `queueEnded` once; no failures |
+
+## Route switching during playback (latest AirPods Pro run)
+
+`testRealtimeRouteSwitchDuringPlayback` starts on built-in speakers with a
+15 s marker MP3 entry, active EQ band, and audio tap, switches the macOS
+default output to AirPods Pro while playing, waits for the engine to recover
+and advance at least 0.1 s of source frames, switches back to built-in speakers
+while still playing, and restores the original default output.
+
+Before the fix discovered by this validation, the system stopped
+`AVAudioEngine` and posted `AVAudioEngineConfigurationChange`; the player state
+stayed `.playing` but `framesRead`, `currentTime`, and tap callbacks froze
+silently with no failure event. `PlaybackEngine` now observes configuration
+changes, tracks intended running state, and restarts the engine on the new
+route (with bounded retries) only when playback was meant to be running; paused
+or stopped sessions are not auto-resumed. The source graph keeps its configured
+PCM format and the output node handles hardware sample-rate conversion.
+
+Latest AirPods Pro run (all 8 hardware tests passed, 0 failures):
+
+| Switch | Measured result |
+|---|---|
+| Built-in speakers (44.1 kHz) → AirPods Pro (48 kHz) while playing | route-switch call to 0.1 s of resumed source frames 652.6 ms; observed configuration-change notification to resumed frames 174.7 ms |
+| AirPods Pro → built-in speakers while playing | route-switch call to resumed frames 679.6 ms; observed configuration-change notification to resumed frames 163.7 ms |
+| Continuity/state | player stayed `.playing` throughout; EQ band and audio tap remained active; tap callbacks increased; `currentTime` reached 1.064 s before stop; 0 failures; 3 configuration-change notifications including restoring AirPods after stop |
+
+The OS route transition introduces a real audible gap (hundreds of
+milliseconds); route switching is recovery, not sample-continuous playback.
+
+## AirPods stereo and spatial-audio behavior
+
+- **Stereo probe:** `testRealtimeStereoSpatialProbe` plays
+  `stereo_pan.flac` (4 s, 44.1 kHz stereo synthetic tones) on the current
+  default output: 1 s left-only 440 Hz, 1 s right-only 660 Hz, 1 s dual
+  440/660, 1 s swapped. On AirPods Pro at 48 kHz the output tap observed 41
+  callbacks / 196,800 frames, 44,600 left-only frames, 44,560 right-only
+  frames, 81,280 dual frames, and peak 0.35 on both channels, with 0 failures.
+  This objectively verifies stereo channel separation and hardware-rate
+  output through the player graph; the sequence is also an audible left/right
+  probe for a listener.
+- **Spatial/Personalized Spatial Audio boundary:** DabPlayer's graph is a
+  stereo `AVAudioSourceNode` → optional effects → mixer path and does not use
+  `AVAudioEnvironmentNode` or any spatial preference API. On macOS the
+  `AVAudioSession` spatial-playback preference/property APIs are unavailable
+  (`AVAudioSession` spatial APIs are iOS/visionOS-scoped), and CoreAudio
+  exposes the AirPods route as a 2-channel output without an app-level
+  Personalized Spatial Audio toggle or HRTF profile. Whether macOS spatializes
+  stereo or applies head tracking is therefore controlled by the system and
+  AirPods/user settings, not by DabPlayer.
+- **Subjective listening:** automated tests cannot hear or judge
+  spatialization, head tracking, personalized HRTF, timbre, or stereo
+  centering. The stereo probe provides audible left-only/right-only/dual/swapped
+  segments for a listener on AirPods Pro; subjective confirmation remains a
+  manual listening check. Note that macOS reports an AirPods input side at
+  24 kHz; DabPlayer is output-only and did not open the microphone.
 
 ## What is validated
 
@@ -78,22 +136,33 @@ from the Bluetooth default device.
 - Live EQ parameter updates, structural rate rewiring, the mixed-output audio
   tap, and local-HTTP remote streaming work against real hardware without
   failure events.
+- Mid-playback default-output switching between built-in 44.1 kHz speakers and
+  48 kHz Bluetooth AirPods Pro recovers automatically after
+  `AVAudioEngineConfigurationChange`, retaining playing state, EQ, and audio
+  tap; the engine restarts on the new route with a real acoustic gap.
+- Stereo channel separation reaches the AirPods output path (left-only,
+  right-only, dual, swapped probe frames verified at the mixer tap); system
+  spatialization/personalization remains outside DabPlayer control.
 
 ## Not yet validated
 
-- **Audible quality / device calibration:** no external microphone recording,
-  speaker/headphone/Bluetooth comparative listening, or stereo gain/level
-  calibration was performed; real-time event timing is not an audio-sample
-  capture test (sample-accurate PCM is covered by offline manual-rendering
-  tests).
+- **Subjective listening / spatial audio:** no automated check can confirm
+  perceived AirPods timbre, stereo centering, Spatial Audio spatialization,
+  head tracking, or Personalized Spatial Audio; those depend on system/AirPods
+  settings and require a listener. No external microphone recording or
+  level calibration was performed; real-time event timing is not an
+  audio-sample capture test (sample-accurate PCM is covered by offline
+  manual-rendering tests).
 - **iOS physical device and system integration:** `AVAudioSession` interruption
   and route notifications, iOS hardware real-time pacing, and iOS device
   render-callback behavior remain unvalidated.
-- **Other hardware routes and route changes:** USB/headphone routes, switching
-  between built-in and Bluetooth **while playback is active**, route
-  sample-rate changes mid-stream, multi-route behavior, and AirPlay 2 remain
-  unvalidated. Bluetooth call latency varied between runs; no RF interference,
-  codec, or battery/power measurements were taken.
+- **Other hardware routes and failures:** USB/headphone routes, AirPods
+  disconnect/reconnect or no-output-device failure after route-change restart
+  retries, multi-route behavior, and AirPlay 2 remain unvalidated. If the
+  engine cannot restart on any route after the bounded retry window, the
+  facade currently has no route-failure error path. Bluetooth call latency
+  varied between runs; no RF interference, codec, or battery/power
+  measurements were taken.
 - **Instruments allocation/retain audit:** the render callback remains
   lock-free and allocation-free by code inspection and the lock-free C ring is
   covered by ThreadSanitizer tests, but a dedicated Instruments Allocations /

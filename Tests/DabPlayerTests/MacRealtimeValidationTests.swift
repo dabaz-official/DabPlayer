@@ -1,3 +1,4 @@
+import CoreAudio
 import XCTest
 @testable import DabPlayer
 
@@ -47,6 +48,23 @@ private final class TimedEventRecorder: DabPlayerDelegate {
     }
 }
 
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+
+    func increment() {
+        lock.lock()
+        value += 1
+        lock.unlock()
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
 private final class TapCounter: @unchecked Sendable {
     private let lock = NSLock()
     private var callbacks = 0
@@ -69,6 +87,71 @@ private final class TapCounter: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return (callbacks, frames, peak)
+    }
+}
+
+private final class StereoTapCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var callbacks = 0
+    private var totalFrames = 0
+    private var leftOnlyFrames = 0
+    private var rightOnlyFrames = 0
+    private var dualFrames = 0
+    private var maxLeft: Float = 0
+    private var maxRight: Float = 0
+
+    func record(left: UnsafePointer<Float>, right: UnsafePointer<Float>, frameCount: Int) {
+        var localLeftOnly = 0
+        var localRightOnly = 0
+        var localDual = 0
+        var localMaxLeft: Float = 0
+        var localMaxRight: Float = 0
+        for index in 0..<frameCount {
+            let l = left[index]
+            let r = right[index]
+            let al = abs(l)
+            let ar = abs(r)
+            localMaxLeft = max(localMaxLeft, al)
+            localMaxRight = max(localMaxRight, ar)
+            if al > 0.05, ar < 0.01 {
+                localLeftOnly += 1
+            } else if ar > 0.05, al < 0.01 {
+                localRightOnly += 1
+            } else if al > 0.05, ar > 0.05 {
+                localDual += 1
+            }
+        }
+        lock.lock()
+        callbacks += 1
+        totalFrames += frameCount
+        leftOnlyFrames += localLeftOnly
+        rightOnlyFrames += localRightOnly
+        dualFrames += localDual
+        maxLeft = max(maxLeft, localMaxLeft)
+        maxRight = max(maxRight, localMaxRight)
+        lock.unlock()
+    }
+
+    var snapshot: (
+        callbacks: Int,
+        totalFrames: Int,
+        leftOnlyFrames: Int,
+        rightOnlyFrames: Int,
+        dualFrames: Int,
+        maxLeft: Float,
+        maxRight: Float
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (
+            callbacks,
+            totalFrames,
+            leftOnlyFrames,
+            rightOnlyFrames,
+            dualFrames,
+            maxLeft,
+            maxRight
+        )
     }
 }
 
@@ -307,6 +390,157 @@ final class MacRealtimeValidationTests: XCTestCase {
         )
     }
 
+    func testRealtimeRouteSwitchDuringPlayback() async throws {
+        try requireMacRealtimeValidation()
+        let originalOutput = routeDefaultOutputDevice()
+        let outputs = routeOutputDevices().filter { routeOutputChannels($0) > 0 }
+        guard let builtIn = outputs.first(where: {
+            routeTransport($0) == kAudioDeviceTransportTypeBuiltIn
+        }), let bluetooth = outputs.first(where: {
+            routeTransport($0) == kAudioDeviceTransportTypeBluetooth
+                || routeTransport($0) == kAudioDeviceTransportTypeBluetoothLE
+        }) else {
+            throw XCTSkip("Route-switch validation requires built-in and Bluetooth output devices")
+        }
+        defer { _ = routeSetDefaultOutputDevice(originalOutput) }
+        XCTAssertEqual(routeSetDefaultOutputDevice(builtIn), noErr)
+        try await Task.sleep(nanoseconds: 500_000_000)
+
+        let player = DabPlayer(
+            configuration: DabPlayerConfiguration(
+                startupBufferDuration: 0.02,
+                targetBufferDuration: 0.5,
+                outputSampleRate: nil,
+                retryPolicy: RetryPolicy(maxRetries: 0, initialDelay: 0, maxDelay: 0)
+            )
+        )
+        defer { player.stop(clearQueue: true) }
+        let recorder = EventRecorder()
+        player.delegate = recorder
+        let engine = try XCTUnwrap(player.engine)
+        let tapCounter = TapCounter()
+        player.audioTap = { left, _, frameCount, _ in
+            tapCounter.record(left: left, frameCount: frameCount)
+        }
+        player.equalizerBands = [EqualizerBand(frequency: 1_000, bandwidth: 1, gain: -3)]
+        let configCounter = LockedCounter()
+        let observer = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine.engine,
+            queue: nil
+        ) { _ in
+            configCounter.increment()
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        let entryID = "rt-route"
+        player.play(AudioEntry(
+            id: entryID,
+            source: .file(url: TestFixtures.url("markers_15s_lame.mp3"))
+        ))
+        let playing = await waitForStateOn(player, timeout: 3.0, expectedID: entryID)
+        XCTAssertTrue(playing.matched)
+        try await Task.sleep(nanoseconds: 500_000_000)
+        let tapBefore = tapCounter.snapshot.callbacks
+
+        let toBluetooth = await switchOutputAndWaitForResume(
+            target: bluetooth,
+            player: player,
+            engine: engine,
+            configCounter: configCounter
+        )
+        XCTAssertNotNil(toBluetooth)
+        XCTAssertEqual(player.state, .playing(entryID: entryID))
+        XCTAssertFalse(engine.lastRenderUnderrun)
+        XCTAssertTrue(recorder.failures.isEmpty)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let tapAfterBluetooth = tapCounter.snapshot.callbacks
+        XCTAssertGreaterThan(tapAfterBluetooth, tapBefore)
+
+        let toBuiltIn = await switchOutputAndWaitForResume(
+            target: builtIn,
+            player: player,
+            engine: engine,
+            configCounter: configCounter
+        )
+        XCTAssertNotNil(toBuiltIn)
+        XCTAssertEqual(player.state, .playing(entryID: entryID))
+        XCTAssertFalse(engine.lastRenderUnderrun)
+        XCTAssertTrue(recorder.failures.isEmpty)
+        try await Task.sleep(nanoseconds: 150_000_000)
+        let tapAfterBuiltIn = tapCounter.snapshot.callbacks
+        XCTAssertGreaterThan(tapAfterBuiltIn, tapAfterBluetooth)
+        let finalCurrentTime = player.currentTime
+        XCTAssertGreaterThan(finalCurrentTime, 0.8)
+        player.stop(clearQueue: true)
+        _ = routeSetDefaultOutputDevice(originalOutput)
+        try await Task.sleep(nanoseconds: 500_000_000)
+        print(
+            "MAC_REALTIME routeSwitch builtIn=\"\(routeName(builtIn))\"@"
+                + "\(routeNominalSampleRate(builtIn)) bluetooth=\"\(routeName(bluetooth))\"@"
+                + "\(routeNominalSampleRate(bluetooth)) "
+                + "btResumeMs=\(toBluetooth?.totalMs ?? -1) "
+                + "btRestartMs=\(toBluetooth?.restartMs ?? -1) "
+                + "builtInResumeMs=\(toBuiltIn?.totalMs ?? -1) "
+                + "builtInRestartMs=\(toBuiltIn?.restartMs ?? -1) "
+                + "tapCallbacks=\(tapAfterBuiltIn) currentTimeSec=\(finalCurrentTime) "
+                + "configChanges=\(configCounter.count) failures=\(recorder.failures.count)"
+        )
+    }
+
+    func testRealtimeStereoSpatialProbe() async throws {
+        try requireMacRealtimeValidation()
+        let output = routeDefaultOutputDevice()
+        let player = DabPlayer(
+            configuration: DabPlayerConfiguration(
+                startupBufferDuration: 0.05,
+                targetBufferDuration: 0.5,
+                outputSampleRate: nil,
+                retryPolicy: RetryPolicy(maxRetries: 0, initialDelay: 0, maxDelay: 0)
+            )
+        )
+        let recorder = EventRecorder()
+        player.delegate = recorder
+        let counter = StereoTapCounter()
+        player.audioTap = { left, right, frameCount, _ in
+            counter.record(left: left, right: right, frameCount: frameCount)
+        }
+        let entryID = "rt-stereo"
+        player.play(AudioEntry(
+            id: entryID,
+            source: .file(url: TestFixtures.url("stereo_pan.flac"))
+        ))
+        let playing = await waitForStateOn(player, timeout: 3.0, expectedID: entryID)
+        XCTAssertTrue(playing.matched)
+        let stopped = await waitForStopped(player, timeout: 6.0)
+        XCTAssertTrue(stopped.matched)
+        XCTAssertEqual(recorder.queueEndedCount, 1)
+        XCTAssertTrue(recorder.failures.isEmpty)
+        let snapshot = counter.snapshot
+        XCTAssertGreaterThan(snapshot.leftOnlyFrames, 20_000)
+        XCTAssertGreaterThan(snapshot.rightOnlyFrames, 20_000)
+        XCTAssertGreaterThan(snapshot.dualFrames, 40_000)
+        XCTAssertGreaterThan(snapshot.maxLeft, 0.2)
+        XCTAssertGreaterThan(snapshot.maxRight, 0.2)
+        let route = routeName(output)
+        let transport = String(format: "0x%08X", routeTransport(output))
+        let rate = player.sampleRate
+        let callbacks = snapshot.callbacks
+        let totalFrames = snapshot.totalFrames
+        let leftOnly = snapshot.leftOnlyFrames
+        let rightOnly = snapshot.rightOnlyFrames
+        let dual = snapshot.dualFrames
+        let maxLeft = snapshot.maxLeft
+        let maxRight = snapshot.maxRight
+        print(
+            "MAC_REALTIME stereoProbe route=\"\(route)\" transport=\(transport) "
+                + "sampleRate=\(rate) callbacks=\(callbacks) totalFrames=\(totalFrames) "
+                + "leftOnlyFrames=\(leftOnly) rightOnlyFrames=\(rightOnly) "
+                + "dualFrames=\(dual) maxLeft=\(maxLeft) maxRight=\(maxRight) "
+                + "sequence=left440,right660,dual,swapped"
+        )
+    }
+
     func testRealtimeRemoteHTTPPlayback() async throws {
         try requireMacRealtimeValidation()
         let server = try LocalTestServer(rateBytesPerSecond: 32_000)
@@ -369,4 +603,148 @@ final class MacRealtimeValidationTests: XCTestCase {
         }
         return (realtimeNow() - start, false)
     }
+
+    private func switchOutputAndWaitForResume(
+        target: AudioDeviceID,
+        player: DabPlayer,
+        engine: PlaybackEngine,
+        configCounter: LockedCounter
+    ) async -> (totalMs: TimeInterval, restartMs: TimeInterval)? {
+        let baselineChanges = configCounter.count
+        let switchStart = realtimeNow()
+        guard routeSetDefaultOutputDevice(target) == noErr else { return nil }
+        while realtimeNow() - switchStart < 3.0 {
+            if configCounter.count > baselineChanges { break }
+            try? await Task.sleep(nanoseconds: 2_000_000)
+        }
+        guard configCounter.count > baselineChanges else { return nil }
+        let stoppedAt = realtimeNow()
+        let stoppedFrames = engine.framesRead
+        let minimumAdvance = UInt64(max(1_024, Int(player.sampleRate * 0.1)))
+        while realtimeNow() - stoppedAt < 3.0 {
+            if engine.engine.isRunning, engine.framesRead >= stoppedFrames + minimumAdvance {
+                let resumedAt = realtimeNow()
+                return (
+                    totalMs: (resumedAt - switchStart) * 1_000,
+                    restartMs: (resumedAt - stoppedAt) * 1_000
+                )
+            }
+            try? await Task.sleep(nanoseconds: 2_000_000)
+        }
+        return nil
+    }
+}
+
+private func routeAddress(
+    _ selector: AudioObjectPropertySelector,
+    scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal
+) -> AudioObjectPropertyAddress {
+    AudioObjectPropertyAddress(
+        mSelector: selector,
+        mScope: scope,
+        mElement: kAudioObjectPropertyElementMain
+    )
+}
+
+private func routeDefaultOutputDevice() -> AudioDeviceID {
+    var device = AudioDeviceID(0)
+    var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+    var addr = routeAddress(kAudioHardwarePropertyDefaultOutputDevice)
+    AudioObjectGetPropertyData(
+        AudioObjectID(kAudioObjectSystemObject),
+        &addr,
+        0,
+        nil,
+        &size,
+        &device
+    )
+    return device
+}
+
+private func routeOutputDevices() -> [AudioDeviceID] {
+    var addr = routeAddress(kAudioHardwarePropertyDevices)
+    var size: UInt32 = 0
+    AudioObjectGetPropertyDataSize(
+        AudioObjectID(kAudioObjectSystemObject),
+        &addr,
+        0,
+        nil,
+        &size
+    )
+    let count = Int(size) / MemoryLayout<AudioDeviceID>.size
+    var ids = [AudioDeviceID](repeating: 0, count: count)
+    AudioObjectGetPropertyData(
+        AudioObjectID(kAudioObjectSystemObject),
+        &addr,
+        0,
+        nil,
+        &size,
+        &ids
+    )
+    return ids
+}
+
+private func routeName(_ id: AudioDeviceID) -> String {
+    var addr = routeAddress(kAudioObjectPropertyName)
+    var value: Unmanaged<CFString>?
+    var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+    AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &value)
+    return value?.takeRetainedValue() as String? ?? "?"
+}
+
+private func routeOutputChannels(_ id: AudioDeviceID) -> Int {
+    var addr = routeAddress(
+        kAudioDevicePropertyStreamConfiguration,
+        scope: kAudioObjectPropertyScopeOutput
+    )
+    var size: UInt32 = 0
+    AudioObjectGetPropertyDataSize(id, &addr, 0, nil, &size)
+    let raw = UnsafeMutableRawPointer.allocate(
+        byteCount: Int(size),
+        alignment: MemoryLayout<AudioBufferList>.alignment
+    )
+    defer { raw.deallocate() }
+    AudioObjectGetPropertyData(id, &addr, 0, nil, &size, raw)
+    let list = UnsafeMutableAudioBufferListPointer(
+        raw.assumingMemoryBound(to: AudioBufferList.self)
+    )
+    return list.reduce(0) { $0 + Int($1.mNumberChannels) }
+}
+
+private func routeTransport(_ id: AudioDeviceID) -> UInt32 {
+    var addr = routeAddress(kAudioDevicePropertyTransportType)
+    var value: UInt32 = 0
+    var size = UInt32(MemoryLayout<UInt32>.size)
+    AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &value)
+    return value
+}
+
+private func routeNominalSampleRate(_ id: AudioDeviceID) -> Double {
+    var addr = routeAddress(kAudioDevicePropertyNominalSampleRate)
+    var value: Float64 = 0
+    var size = UInt32(MemoryLayout<Float64>.size)
+    AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &value)
+    return value
+}
+
+@discardableResult
+private func routeSetDefaultOutputDevice(_ id: AudioDeviceID) -> OSStatus {
+    var device = id
+    let size = UInt32(MemoryLayout<AudioDeviceID>.size)
+    for selector in [
+        kAudioHardwarePropertyDefaultOutputDevice,
+        kAudioHardwarePropertyDefaultSystemOutputDevice,
+    ] {
+        var addr = routeAddress(selector)
+        let status = AudioObjectSetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &addr,
+            0,
+            nil,
+            size,
+            &device
+        )
+        if status != noErr { return status }
+    }
+    return noErr
 }

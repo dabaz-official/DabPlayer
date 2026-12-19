@@ -385,9 +385,12 @@ public final class DabAudioSessionCoordinator {
   `shouldResume` option and prior activity. The host can instead handle
   transitions in `onInterruption`/`onRouteChange` callbacks.
 - Available on iOS only. No macOS route-change helper is currently provided.
-  AirPlay 2 renderer behavior remains architecture-level evaluation pending
-  hardware validation; route sample-rate changes are reported but not
-  automatically rebuilt by the engine.
+  On macOS, `AVAudioEngineConfigurationChange` for a default-output route or
+  sample-rate change automatically restarts the hardware engine when playback
+  was intended to be running, preserving the source graph, EQ, and audio tap;
+  the configured source PCM format stays fixed while output-node rate
+  conversion handles the hardware rate. AirPlay 2 renderer behavior remains
+  architecture-level evaluation pending hardware validation.
 
 ## Host responsibilities
 

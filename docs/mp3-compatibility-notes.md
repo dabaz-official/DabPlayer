@@ -251,7 +251,7 @@ New `ICYMetadataTests` (6 tests) cover:
 The existing remote resolver/streaming and decoder Range tests still pass
 through the fixed-length factory path. The default suite has 58
 hardware-independent tests (including `ConcurrencyTests` and FLAC fixtures)
-plus 6 opt-in macOS real-time tests skipped unless the hardware-validation
+plus 8 opt-in macOS real-time tests skipped unless the hardware-validation
 environment variable is set.
 
 ### Limits

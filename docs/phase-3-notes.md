@@ -135,11 +135,12 @@ paper evaluation rather than a measured verdict:
   output path, so AirPlay transport latency does not change the local rendered
   boundary samples.
 - AirPlay routes add transport buffering/latency and can change the active
-  hardware route format/sample rate. Our engine resolves the output sample rate
-  at initialization and does not automatically rebuild the graph on a route
-  sample-rate change; the host currently must coordinate restart/recreation or
-  future engine work must handle `AVAudioSession.routeChangeNotification`
-  format changes and larger startup/target buffer tuning for AirPlay.
+  hardware route format/sample rate. On macOS the engine now observes
+  `AVAudioEngineConfigurationChange` and automatically restarts after a
+  default-output route/sample-rate change while keeping its configured source
+  PCM format (output-node rate conversion handles the hardware rate). The iOS
+  `AVAudioSession` route-change path remains host-coordinated, and larger
+  startup/target buffer tuning for AirPlay is still untested.
 - Before claiming AirPlay 2 renderer parity, validate on real AirPlay hardware:
   latency/underrun behavior, route switching, sample-rate/format changes,
   interruption/route combinations, and whether system output buffering requires
