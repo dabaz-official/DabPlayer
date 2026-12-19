@@ -20,6 +20,10 @@ private struct PlaybackFailure: Error, Sendable {
 /// and writes planar stereo PCM into the bounded ring until finished,
 /// cancelled, or terminally failed. It never touches the render thread.
 final class PlaybackProducer: @unchecked Sendable {
+    /// Internal test seam for injecting byte sources at the network/file
+    /// boundary; production callers leave this nil.
+    typealias ByteSourceFactory = @Sendable (AudioSource, Bool) throws -> any ByteSource
+
     private let entry: AudioEntry
     private let configuration: DabPlayerConfiguration
     private let sampleRate: Double
@@ -28,6 +32,7 @@ final class PlaybackProducer: @unchecked Sendable {
     private let startFrame: Int64
     private let generation: UInt64
     private let initialResolveReason: ResolveReason
+    private let byteSourceFactory: ByteSourceFactory?
     private let onEvent: @Sendable (PipelineEvent, UInt64) async -> Void
 
     init(
@@ -39,6 +44,7 @@ final class PlaybackProducer: @unchecked Sendable {
         startFrame: Int64,
         generation: UInt64,
         initialResolveReason: ResolveReason,
+        byteSourceFactory: ByteSourceFactory? = nil,
         onEvent: @escaping @Sendable (PipelineEvent, UInt64) async -> Void
     ) {
         self.entry = entry
@@ -49,6 +55,7 @@ final class PlaybackProducer: @unchecked Sendable {
         self.startFrame = max(0, startFrame)
         self.generation = generation
         self.initialResolveReason = initialResolveReason
+        self.byteSourceFactory = byteSourceFactory
         self.onEvent = onEvent
     }
 
@@ -379,6 +386,17 @@ final class PlaybackProducer: @unchecked Sendable {
         _ source: AudioSource,
         preferSequential: Bool
     ) throws -> any ByteSource {
+        if let byteSourceFactory {
+            do {
+                return try byteSourceFactory(source, preferSequential)
+            } catch let failure as PlaybackFailure {
+                throw failure
+            } catch let error as ByteSourceError {
+                throw mapByteSourceError(error)
+            } catch {
+                throw error
+            }
+        }
         do {
             switch source {
             case .remote(let url, let headers):

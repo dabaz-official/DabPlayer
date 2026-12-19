@@ -28,6 +28,7 @@ private struct ManagedRingState {
 @MainActor
 public final class DabPlayer {
     private let configuration: DabPlayerConfiguration
+    private let byteSourceFactory: PlaybackProducer.ByteSourceFactory?
     /// Internal for manual-rendering tests; not part of the public API.
     let engine: PlaybackEngine?
     let sampleRate: Double
@@ -167,8 +168,13 @@ public final class DabPlayer {
         self.init(configuration: configuration, mode: .realtime)
     }
 
-    internal init(configuration: DabPlayerConfiguration = .init(), mode: PlaybackEngineMode) {
+    internal init(
+        configuration: DabPlayerConfiguration = .init(),
+        mode: PlaybackEngineMode,
+        byteSourceFactory: PlaybackProducer.ByteSourceFactory? = nil
+    ) {
         self.configuration = configuration
+        self.byteSourceFactory = byteSourceFactory
         let engine = try? PlaybackEngine(
             sampleRate: configuration.outputSampleRate,
             mode: mode
@@ -655,7 +661,8 @@ public final class DabPlayer {
             startupFrames: threshold,
             startFrame: startFrame,
             generation: token,
-            initialResolveReason: .initialLoad
+            initialResolveReason: .initialLoad,
+            byteSourceFactory: byteSourceFactory
         ) { [weak self] event, eventToken in
             await self?.handle(event: event, generation: eventToken)
         }
