@@ -30,12 +30,13 @@ macOS 13+).
 - iOS-only `DabAudioSessionCoordinator` for interruption and route-change
   observation with host-owned session policy.
 - Public API doc comments, host integration guide, v1.0 versioning policy,
-  Producer retry/cancellation boundary coverage, and offline local verification
-  via `./Scripts/verify.sh build test tsan ios`.
+  Producer retry/cancellation boundary coverage, fixed-length HTTP Range fault
+  integration coverage, and offline local verification via
+  `./Scripts/verify.sh build test tsan ios`.
 
 ### Verification baseline
 
-- Local suite: 87 tests (79 hardware-independent tests plus 8 opt-in macOS
+- Local suite: 91 tests (83 hardware-independent tests plus 8 opt-in macOS
   hardware real-time tests skipped by default); ThreadSanitizer ring/router/
   facade suite; generic iOS Simulator build.
 - Recorded hardware validation reports: macOS built-in speakers and AirPods Pro

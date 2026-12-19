@@ -58,6 +58,8 @@ class FixtureServer(ThreadingHTTPServer):
         self.quiet = quiet
         self.icy_lock = threading.Lock()
         self.icy_drop_counts: dict[str, int] = {}
+        self.range_fault_lock = threading.Lock()
+        self.range_fault_counts: dict[str, int] = {}
 
 
 class FixtureRequestHandler(BaseHTTPRequestHandler):
@@ -114,6 +116,128 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
             return "invalid"
         return start, min(end, size - 1)
 
+    @staticmethod
+    def _query_int(query: dict, name: str, default: int) -> int:
+        raw = query.get(name)
+        if not raw:
+            return default
+        try:
+            return int(raw[0])
+        except ValueError:
+            return default
+
+    @staticmethod
+    def _query_float(query: dict, name: str, default: float) -> float:
+        raw = query.get(name)
+        if not raw:
+            return default
+        try:
+            return float(raw[0])
+        except ValueError:
+            return default
+
+    def _range_fault(
+        self,
+        query: dict,
+        range_header: str | None,
+    ) -> tuple[str, int, int] | None:
+        mode = query.get("range_fail_mode", [None])[0]
+        if mode is None or self.command != "GET" or range_header is None:
+            return None
+        after = max(0, self._query_int(query, "range_fail_after", 0))
+        remaining = self._query_int(query, "range_fail_remaining", 1)
+        with self.server.range_fault_lock:
+            index = self.server.range_fault_counts.get(self.path, 0)
+            self.server.range_fault_counts[self.path] = index + 1
+        if index < after:
+            return None
+        failure_number = index - after
+        if remaining >= 0 and failure_number >= remaining:
+            return None
+        status_code = self._query_int(query, "range_fail_status", 500)
+        truncate_bytes = self._query_int(query, "range_fail_truncate_bytes", 0)
+        return mode, status_code, truncate_bytes
+
+    def _send_range_fault_status(
+        self,
+        status_code: int,
+        range_header: str | None,
+    ) -> None:
+        if status_code < 400 or status_code > 599:
+            status_code = 500
+        self.send_response(status_code)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.close_connection = True
+        self.end_headers()
+        self._log_access(range_header, status_code, 0)
+
+    def _send_range_as_ok(
+        self,
+        path: Path,
+        content_type: str,
+        size: int,
+        range_header: str | None,
+    ) -> None:
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(size))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.close_connection = True
+        self.end_headers()
+        self._log_access(range_header, HTTPStatus.OK, size)
+        if self.command == "HEAD":
+            return
+        try:
+            with path.open("rb") as handle:
+                while True:
+                    chunk = handle.read(CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            return
+
+    def _send_truncated_range(
+        self,
+        path: Path,
+        start: int,
+        end: int,
+        size: int,
+        content_type: str,
+        truncate_bytes: int,
+        range_header: str | None,
+    ) -> None:
+        length = max(0, end - start + 1)
+        self.send_response(HTTPStatus.PARTIAL_CONTENT)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.send_header("Connection", "close")
+        self.close_connection = True
+        self.end_headers()
+        self._log_access(range_header, HTTPStatus.PARTIAL_CONTENT, length)
+        if length == 0:
+            return
+        send_length = truncate_bytes if truncate_bytes > 0 else max(1, length // 2)
+        send_length = min(send_length, length)
+        try:
+            with path.open("rb") as handle:
+                handle.seek(start)
+                data = handle.read(send_length)
+                if data:
+                    self.wfile.write(data)
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            return
+
     def _handle(self, *, send_body: bool) -> None:
         path = self._resolve_path()
         if path is None:
@@ -138,6 +262,29 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
         content_type = CONTENT_TYPES.get(path.suffix.lower())
         if content_type is None:
             content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+
+        if self.command == "GET" and range_header is not None:
+            range_fault = self._range_fault(query, range_header)
+            if range_fault is not None and send_body:
+                mode, status_code, truncate_bytes = range_fault
+                if mode == "status":
+                    self._send_range_fault_status(status_code, range_header)
+                    return
+                if mode == "ok200":
+                    self._send_range_as_ok(path, content_type, size, range_header)
+                    return
+                if mode == "truncate":
+                    if parsed_range is None:
+                        start, end = 0, size - 1
+                    else:
+                        start, end = parsed_range
+                    self._send_truncated_range(
+                        path, start, end, size, content_type, truncate_bytes, range_header
+                    )
+                    return
+            stall_ms = self._query_float(query, "range_stall_ms", 0.0)
+            if stall_ms > 0 and send_body:
+                time.sleep(stall_ms / 1000.0)
 
         if parsed_range is None:
             start, end = 0, size - 1
