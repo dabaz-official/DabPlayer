@@ -182,10 +182,12 @@ New `MP3AssumptionTrimTests` (6 tests) cover:
   audible, so the host never receives next-entry metadata while the previous
   entry is still current.
 - Sequential streams report unknown length: `duration == 0`, `isSeekable ==
-  false`, `bufferedTime == nil`, and `seek(to:)` is a no-op. They cannot resume
-  at a previous position after a retry once decoding has written frames; such a
-  retry fails with a non-retryable network error instead of restarting from the
-  middle of the stream.
+  false`, `bufferedTime == nil`, and `seek(to:)` is a no-op. On a recoverable
+  network failure after decoding has written frames, the retry policy reopens a
+  fresh HTTP request from stream offset zero; its decoded frames append to the
+  ring after any already-buffered frames drain. There is no byte/frame-position
+  resume or timeline-continuity guarantee across reconnect, so live audio may
+  repeat or jump around the disconnect.
 - The streaming source bounds buffered HTTP body plus decoded logical bytes at
   512 KiB, suspends the URL session data task when exceeded, and resumes it
   after the decoder drains below half the cap. Recent logical bytes are
@@ -214,15 +216,20 @@ New `MP3AssumptionTrimTests` (6 tests) cover:
   and after each decode read, forwarding them as `PipelineEvent.metadata` for
   the producer generation. `DabPlayer` buffers per-token pending snapshots (up
   to 128) and flushes them at startup or audible preload switch. The producer
-  skips the MP3 byte-range seek planner for non-seekable sources.
-- `Tests/DabPlayerTests/Support/local_http_server.py` adds a test-only
-  `?icy=1&metaint=N` mode that responds without `Content-Length`, sends static
-  ICY headers, and streams a fixture with metadata blocks every `N` audio
-  bytes.
+  skips the MP3 byte-range seek planner for non-seekable sources. For a
+  non-seekable retry it resets the decoder seek target to zero so the fresh
+  connection starts at stream offset zero; the optional `assumeEncoderDelay`
+  leading trim is applied again to the fresh connection when that policy is
+  enabled.
+- `Tests/DabPlayerTests/Support/local_http_server.py` adds test-only
+  `?icy=1&metaint=N` stream controls: static ICY headers and metadata blocks
+  every `N` audio bytes, optional `delay_ms` throttling, and optional
+  `drop_after_bytes`/`drop_once` truncated responses that make URLSession report
+  a mid-stream transport error.
 
 ### Verification
 
-New `ICYMetadataTests` (4 tests) cover:
+New `ICYMetadataTests` (6 tests) cover:
 
 - header normalization/filtering and metadata-block parsing with unescaped
   apostrophes, UTF-8, Latin-1 fallback, escaped quotes, and NUL padding;
@@ -234,10 +241,16 @@ New `ICYMetadataTests` (4 tests) cover:
 - facade manual rendering of a local ICY stream: `isSeekable == false`,
   `duration == 0`, `seek(to:)` no-op, metadata snapshots emitted in order after
   `currentEntryChanged`, exact PCM equality with the full 44.1 kHz reference,
-  normal completion, and no failures.
+  normal completion, and no failures;
+- fault injection: a first connection truncated mid-stream forces
+  `.retry(attempt: 1)` with a fresh request, appends the fresh stream's frames,
+  completes playback once, and emits no failure; and
+- cancellation: stopping a throttled streaming connection while playing
+  cancels cleanly with no late failure, queue-ended event, or state change.
 
 The existing remote resolver/streaming and decoder Range tests still pass
-through the fixed-length factory path, and the full suite has 52 tests.
+through the fixed-length factory path, and the full suite has 56 tests
+(including the new `ConcurrencyTests` suite).
 
 ### Limits
 
@@ -264,6 +277,11 @@ through the fixed-length factory path, and the full suite has 52 tests.
   while the current entry plays. Pause applies backpressure only once buffering
   reaches the 512 KiB cap, and a suspended streaming connection remains open
   until the entry is replaced/stopped or the source is released.
-- The streaming source's retry/cancellation path is tested only by normal
-  finite completion; network interruption mid-stream and cancellation promptness
-  with stalled sockets are not fault-injection tested.
+- Retry of a sequential stream restarts from stream offset zero and appends
+  fresh frames after any ring-buffered frames; it is not timeline-continuous
+  and can duplicate audio from the initial partial response or skip content
+  around the disconnect. Exhausted retry budget still fails terminally.
+- Fault injection covers truncated-body transport errors and stop during a
+  throttled stream locally; it does not cover stalled sockets without data,
+  TLS/network timeouts, or cancellation promptness while a synchronous HEAD or
+  Range fetch is blocked.

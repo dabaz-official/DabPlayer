@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import mimetypes
 import sys
+import threading
 import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -55,6 +56,8 @@ class FixtureServer(ThreadingHTTPServer):
         self.root = root.resolve()
         self.rate = rate
         self.quiet = quiet
+        self.icy_lock = threading.Lock()
+        self.icy_drop_counts: dict[str, int] = {}
 
 
 class FixtureRequestHandler(BaseHTTPRequestHandler):
@@ -184,6 +187,27 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
                     if delay > 0:
                         time.sleep(delay)
 
+    def _build_icy_body(self, data: bytes, metaint: int) -> bytes:
+        body = bytearray()
+        position = 0
+        block_index = 0
+        while position < len(data):
+            take = min(metaint, len(data) - position)
+            body.extend(data[position:position + take])
+            position += take
+            if take == metaint:
+                title, url = ICY_TITLES[block_index % len(ICY_TITLES)]
+                block_index += 1
+                text = f"StreamTitle='{title}';StreamUrl='{url}';".encode("utf-8")
+                units = max(1, (len(text) + 15) // 16)
+                if units > 255:
+                    units = 255
+                    text = text[: units * 16]
+                padded = text.ljust(units * 16, b"\x00")
+                body.append(units)
+                body.extend(padded)
+        return bytes(body)
+
     def _handle_icy(self, path: Path, query: dict, *, send_body: bool) -> None:
         try:
             metaint = int(query.get("metaint", ["2048"])[0])
@@ -191,6 +215,27 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
             metaint = 2048
         if metaint <= 0:
             metaint = 2048
+        try:
+            drop_after_bytes = int(query.get("drop_after_bytes", ["0"])[0])
+        except ValueError:
+            drop_after_bytes = 0
+        try:
+            delay_ms = float(query.get("delay_ms", ["0"])[0])
+        except ValueError:
+            delay_ms = 0.0
+        drop_once = query.get("drop_once", ["0"])[0] == "1"
+
+        do_drop = False
+        if send_body and drop_after_bytes > 0:
+            if drop_once:
+                with self.server.icy_lock:
+                    count = self.server.icy_drop_counts.get(self.path, 0)
+                    if count == 0:
+                        self.server.icy_drop_counts[self.path] = 1
+                        do_drop = True
+            else:
+                do_drop = True
+        body = self._build_icy_body(path.read_bytes(), metaint) if send_body else None
 
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "audio/mpeg")
@@ -198,36 +243,30 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
         for name, value in ICY_STATIC_HEADERS:
             self.send_header(name, value)
         self.send_header("icy-metaint", str(metaint))
+        if do_drop and body is not None:
+            # Declare a larger body and close early so URLSession reports a
+            # transport error instead of a clean EOF.
+            self.send_header("Content-Length", str(len(body) + 64 * 1024))
         self.send_header("Connection", "close")
         self.close_connection = True
         self.end_headers()
 
-        if not send_body:
+        if not send_body or body is None:
             self._log_access(self.headers.get("Range"), HTTPStatus.OK, 0)
             return
 
-        data = path.read_bytes()
-        self._log_access(self.headers.get("Range"), HTTPStatus.OK, len(data))
+        payload = body[:drop_after_bytes] if do_drop else body
+        self._log_access(self.headers.get("Range"), HTTPStatus.OK, len(payload))
+        chunk_size = 512 if delay_ms > 0 else len(payload)
         position = 0
-        block_index = 0
         try:
-            while position < len(data):
-                take = min(metaint, len(data) - position)
-                chunk = data[position:position + take]
-                position += take
+            while position < len(payload):
+                chunk = payload[position:position + chunk_size]
+                position += len(chunk)
                 self.wfile.write(chunk)
                 self.wfile.flush()
-                if take == metaint:
-                    title, url = ICY_TITLES[block_index % len(ICY_TITLES)]
-                    block_index += 1
-                    text = f"StreamTitle='{title}';StreamUrl='{url}';".encode("utf-8")
-                    units = max(1, (len(text) + 15) // 16)
-                    if units > 255:
-                        units = 255
-                        text = text[: units * 16]
-                    padded = text.ljust(units * 16, b"\x00")
-                    self.wfile.write(bytes([units]) + padded)
-                    self.wfile.flush()
+                if delay_ms > 0:
+                    time.sleep(delay_ms / 1000.0)
         except (BrokenPipeError, ConnectionResetError):
             return
 

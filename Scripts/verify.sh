@@ -11,7 +11,7 @@ Run local verification steps from the repository root. With no arguments all
 steps run in this order:
   build   swift build
   test    swift test
-  tsan    swift test --sanitize=thread --filter RingBufferTests
+  tsan    swift test --sanitize=thread --filter 'RingBufferTests|ConcurrencyTests'
   ios     generic iOS Simulator build with xcodebuild
 
 Examples:
@@ -70,8 +70,8 @@ run_step() {
             swift test
             ;;
         tsan)
-            echo "== Ring buffer ThreadSanitizer =="
-            swift test --sanitize=thread --filter RingBufferTests
+            echo "== Ring/router/facade ThreadSanitizer =="
+            swift test --sanitize=thread --filter 'RingBufferTests|ConcurrencyTests'
             ;;
         ios)
             echo "== iOS Simulator build =="

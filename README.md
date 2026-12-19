@@ -97,7 +97,8 @@ network buffer -> demuxer -> decoder -> PCM ring buffer -> Deck
 ## Verification
 
 Run the full local verification pipeline on this Mac (macOS build + tests,
-ring-buffer ThreadSanitizer, and generic iOS Simulator compile):
+lock-free ring/router and facade concurrency ThreadSanitizer, and generic iOS
+Simulator compile):
 
 ```sh
 ./Scripts/verify.sh

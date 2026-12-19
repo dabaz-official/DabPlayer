@@ -105,7 +105,10 @@ final class PlaybackProducer: @unchecked Sendable {
                 } else {
                     let fullDecoder = try PCMDecoder(source: byteSource)
                     let decoderInfo = try fullDecoder.configure(sampleRate: sampleRate)
-                    var seekTarget = resumeFrame
+                    // A sequential stream (non-seekable ICY/live response) starts
+                    // every connection at stream offset zero. On reconnect its
+                    // fresh frames append after any already-buffered ring frames.
+                    var seekTarget = byteSource.isSeekable ? resumeFrame : 0
                     var finalDuration = decoderInfo.duration
 
                     if configuration.assumeEncoderDelay,
@@ -116,7 +119,7 @@ final class PlaybackProducer: @unchecked Sendable {
                             outputSampleRate: sampleRate
                         )
                         if leading > 0 {
-                            if resumeFrame == 0 {
+                            if !byteSource.isSeekable || resumeFrame == 0 {
                                 framesToDiscard = leading
                             } else {
                                 seekTarget = resumeFrame + leading
@@ -140,15 +143,6 @@ final class PlaybackProducer: @unchecked Sendable {
                         }
                     }
                     if seekTarget > 0 {
-                        guard byteSource.isSeekable else {
-                            throw PlaybackFailure(
-                                playerError: PlayerError(
-                                    code: .network,
-                                    message: "Live stream cannot resume at the previous position"
-                                ),
-                                retryable: false
-                            )
-                        }
                         try fullDecoder.seek(toFrame: seekTarget)
                     }
                     decoder = fullDecoder

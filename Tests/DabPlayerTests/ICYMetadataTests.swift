@@ -224,4 +224,105 @@ final class ICYMetadataTests: XCTestCase {
         XCTAssertEqual(recorder.queueEndedCount, 1)
         XCTAssertTrue(recorder.failures.isEmpty)
     }
+
+    func testICYStreamReconnectsAfterMidStreamDrop() async throws {
+        let server = try LocalTestServer()
+        defer { server.stop() }
+        let fixture = "pair_a_lame.mp3"
+        let expected = try decodeReferenceFixture(fixture)
+        let url = server.url(for: fixture, queryItems: [
+            URLQueryItem(name: "icy", value: "1"),
+            URLQueryItem(name: "metaint", value: "2048"),
+            URLQueryItem(name: "drop_after_bytes", value: "4096"),
+            URLQueryItem(name: "drop_once", value: "1"),
+        ])
+        let player = DabPlayer(
+            configuration: DabPlayerConfiguration(
+                startupBufferDuration: 0.02,
+                targetBufferDuration: 1.0,
+                outputSampleRate: 44_100,
+                retryPolicy: RetryPolicy(maxRetries: 1, initialDelay: 0.02, maxDelay: 0.02)
+            ),
+            mode: .manualRendering
+        )
+        let recorder = EventRecorder()
+        player.delegate = recorder
+        let engine = try XCTUnwrap(player.engine)
+        let reasons = ResolverRecorder()
+        let entry = AudioEntry(id: "icy-retry", resolver: { reason in
+            reasons.record(reason)
+            return .remote(url: url, headers: [:])
+        })
+        player.play(entry)
+
+        let active = await waitUntil(timeout: 5.0) {
+            if case .playing(let id) = player.state { return id == "icy-retry" }
+            return player.state == .stopped
+        }
+        XCTAssertTrue(active)
+        let recovered = await waitUntil(timeout: 5.0) {
+            reasons.reasons.count >= 2 && engine.framesWritten >= UInt64(expected.frameCount)
+        }
+        XCTAssertTrue(recovered)
+        XCTAssertEqual(reasons.reasons.count, 2)
+        if case .initialLoad = reasons.reasons[0] {
+            // expected first connection
+        } else {
+            XCTFail("first connection should resolve with initialLoad")
+        }
+        if case .retry(let attempt) = reasons.reasons[1] {
+            XCTAssertEqual(attempt, 1)
+        } else {
+            XCTFail("mid-stream drop should reconnect with retry(1)")
+        }
+        XCTAssertTrue(recorder.failures.isEmpty)
+
+        var rendered = 0
+        while player.state != .stopped && rendered < 400 {
+            _ = try engine.renderOffline(maxFrames: 4_096)
+            rendered += 1
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertEqual(player.state, .stopped)
+        XCTAssertEqual(recorder.queueEndedCount, 1)
+        XCTAssertEqual(recorder.entryChangeIDs, ["icy-retry", nil])
+        XCTAssertTrue(recorder.failures.isEmpty)
+    }
+
+    func testStoppingSlowICYStreamCancelsWithoutLateFailure() async throws {
+        let server = try LocalTestServer()
+        defer { server.stop() }
+        let fixture = "pair_a_lame.mp3"
+        let url = server.url(for: fixture, queryItems: [
+            URLQueryItem(name: "icy", value: "1"),
+            URLQueryItem(name: "metaint", value: "2048"),
+            URLQueryItem(name: "delay_ms", value: "40"),
+        ])
+        let player = DabPlayer(
+            configuration: DabPlayerConfiguration(
+                startupBufferDuration: 0.02,
+                targetBufferDuration: 1.0,
+                outputSampleRate: 44_100,
+                retryPolicy: RetryPolicy(maxRetries: 0, initialDelay: 0, maxDelay: 0)
+            ),
+            mode: .manualRendering
+        )
+        let recorder = EventRecorder()
+        player.delegate = recorder
+        let entry = AudioEntry(id: "icy-slow", source: .remote(url: url, headers: [:]))
+        player.play(entry)
+
+        let playing = await waitUntil(timeout: 3.0) {
+            if case .playing(let id) = player.state { return id == "icy-slow" }
+            return false
+        }
+        XCTAssertTrue(playing)
+        player.stop(clearQueue: true)
+        XCTAssertEqual(player.state, .stopped)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(player.state, .stopped)
+        XCTAssertTrue(recorder.failures.isEmpty)
+        XCTAssertEqual(recorder.queueEndedCount, 0)
+        XCTAssertEqual(recorder.entryChangeIDs.last ?? nil, nil)
+    }
 }
