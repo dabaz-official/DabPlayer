@@ -75,6 +75,8 @@
 - FLAC metadata/artwork/lyrics are not exposed; only ICY metadata events exist
   for sequential streams. Embedded tag parsing and Now Playing are host/core
   follow-ups outside this slice.
-- Ogg Vorbis still requires a separate third-party codec decision and ADR; it
-  is not implemented by this change.
+- Ogg Vorbis is deferred per
+  [`adr/0002-defer-ogg-vorbis.md`](adr/0002-defer-ogg-vorbis.md); it requires
+  either verified system support on all deployment targets or a new dependency
+  decision.
 - No physical-device or live-network FLAC validation was performed.

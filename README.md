@@ -92,6 +92,9 @@ network buffer -> demuxer -> decoder -> PCM ring buffer -> Deck
   seek, and verification notes
 - [`docs/adr/0001-foundation.md`](docs/adr/0001-foundation.md) — architecture
   decision: standalone native streaming core with host-owned product state
+- [`docs/adr/0002-defer-ogg-vorbis.md`](docs/adr/0002-defer-ogg-vorbis.md) —
+  architecture decision: defer Ogg Vorbis support pending a concrete
+  requirement or verified codec path
 - [`docs/design-review-risks.md`](docs/design-review-risks.md) — risks and
   clarifications to settle during Phase 0
 - [`AGENTS.md`](AGENTS.md) — project contract, pins, commands, and gates
@@ -125,9 +128,9 @@ same script.
 4. **DabMix** — separate package: dual-deck crossfade, transition policy, and
    later beat-aware AutoMix research.
 
-FLAC is supported through the system AudioToolbox decoder; Ogg Vorbis still
-needs a separate third-party codec ADR. AirPlay renderer output needs hardware
-validation.
+FLAC is supported through the system AudioToolbox decoder. Ogg Vorbis is
+deferred per [ADR 0002](docs/adr/0002-defer-ogg-vorbis.md). AirPlay renderer
+output needs hardware validation.
 
 ## Reference
 

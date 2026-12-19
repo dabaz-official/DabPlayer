@@ -461,7 +461,9 @@ Still open for later phases:
   tagged `Xing`/`Info` streams, while metadata-less MP3 and ambiguous VBR
   anchors still fall back to the scanned callback seek.
 - FLAC is implemented through AudioToolbox (see
-  [`flac-support.md`](flac-support.md)); Ogg Vorbis still needs a separate
-  third-party codec decision/ADR and may stay optional.
+  [`flac-support.md`](flac-support.md)); Ogg Vorbis is deferred per
+  [`adr/0002-defer-ogg-vorbis.md`](adr/0002-defer-ogg-vorbis.md). Adding it
+  later requires either verified system support on all deployment targets or a
+  new dependency decision.
 - `rate` lives in the core facade (0.25...4.0, via `AVAudioUnitTimePitch` when
   not 1.0); device/effects validation remains.

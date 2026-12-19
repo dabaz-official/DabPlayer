@@ -111,7 +111,8 @@ Full suite currently has 34 tests.
   hardware/device route validation, latency measurement, or multi-route test was
   possible in this environment.
 - FLAC support is implemented through the system AudioToolbox decoder; see
-  [`flac-support.md`](flac-support.md). Ogg Vorbis support remains deferred.
+  [`flac-support.md`](flac-support.md). Ogg Vorbis is deferred per
+  [`adr/0002-defer-ogg-vorbis.md`](adr/0002-defer-ogg-vorbis.md).
   The MP3 compatibility follow-ups (`assumeEncoderDelay`, VBR/resampled
   byte-range seek, and sequential ICY streaming/metadata events) are
   implemented for their documented fixture and local-HTTP scope; see
