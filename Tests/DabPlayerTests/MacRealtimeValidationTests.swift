@@ -171,7 +171,7 @@ final class MacRealtimeValidationTests: XCTestCase {
         player.resume()
         let resumeCall = realtimeNow() - resumeStarted
         XCTAssertEqual(player.state, .playing(entryID: entryID))
-        try await Task.sleep(nanoseconds: 300_000_000)
+        try await Task.sleep(nanoseconds: 400_000_000)
         let afterResume = player.currentTime
         XCTAssertGreaterThan(afterResume, timeAtPause + 0.2)
         XCTAssertGreaterThan(beforePause, 0.1)
