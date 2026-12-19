@@ -177,7 +177,24 @@ final class PCMDecoder {
         )
         var duration: TimeInterval = 0
         if lengthStatus == noErr, lengthFrames > 0 {
-            duration = Double(lengthFrames) / sampleRate
+            // FileLengthFrames is reported in the file's native sample rate;
+            // scale it onto the client output timeline when resampling.
+            var outputFrames = lengthFrames
+            var fileFormat = AudioStreamBasicDescription()
+            var fileFormatSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+            if AudioFileGetProperty(
+                fileID,
+                kAudioFilePropertyDataFormat,
+                &fileFormatSize,
+                &fileFormat
+            ) == noErr,
+               fileFormat.mSampleRate > 0,
+               abs(fileFormat.mSampleRate - sampleRate) > 1e-6 {
+                outputFrames = Int64(
+                    (Double(lengthFrames) * sampleRate / fileFormat.mSampleRate).rounded()
+                )
+            }
+            duration = Double(outputFrames) / sampleRate
         } else {
             // Fallback: AudioFile estimated duration in seconds.
             var estimated: Float64 = 0

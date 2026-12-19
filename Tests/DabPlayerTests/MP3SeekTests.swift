@@ -133,15 +133,180 @@ final class MP3SeekTests: XCTestCase {
         XCTAssertLessThanOrEqual(firstPCMBytes, 49_152)
     }
 
+    func testVBRPlannerOverLocalHTTPUsesBoundedSeekBytes() throws {
+        let server = try LocalTestServer()
+        defer { server.stop() }
+        let fixture = "markers_10s_vbr.mp3"
+        let source = try HTTPRangeByteSource(
+            url: server.url(for: fixture),
+            headers: [:],
+            blockSize: 8_192,
+            maxCachedBlocks: 16
+        )
+        let reference = try decodeReferenceFixture(fixture)
+        let targetFrame: Int64 = 209_475
+        let plan = try XCTUnwrap(try MP3SeekPlanner.makePlan(
+            source: source,
+            targetOutputFrame: targetFrame,
+            outputSampleRate: 44_100
+        ))
+        let planBytes = source.fetchedPayloadBytes
+        let planRequests = source.payloadRequestCount
+        print("MP3_SEEK_VBR_HTTP planBytes=\(planBytes) planRequests=\(planRequests) anchor=\(plan.anchorByteOffset)")
+        XCTAssertLessThanOrEqual(planBytes, 32_768)
+        XCTAssertLessThanOrEqual(planRequests, 6)
+        let window = WindowedByteSource(base: source, startOffset: plan.anchorByteOffset, prefix: plan.headerPrefix)
+        let decoder = try PCMDecoder(source: window, preferredFileTypeHint: kAudioFileMP3Type)
+        _ = try decoder.configure(sampleRate: 44_100, queryDuration: false)
+        let pcm = try readAfterDiscard(decoder: decoder, discardFrames: plan.discardFrames, wantedFrames: 8_192)
+        let start = Int(targetFrame)
+        XCTAssertEqual(pcm.left, Array(reference.left[start..<(start + 8_192)]))
+        XCTAssertEqual(pcm.right, Array(reference.right[start..<(start + 8_192)]))
+    }
+
+    func testVBRPlanLocatesExactAnchorAndMatchesReferencePCM() throws {
+        let fixture = "markers_10s_vbr.mp3"
+        let reference = try decodeReferenceFixture(fixture)
+        XCTAssertEqual(reference.frameCount, 441_000)
+        let file = try FileByteSource(url: TestFixtures.url(fixture))
+        let targetFrame: Int64 = 209_475 // 4.75 s
+        let plan = try XCTUnwrap(try MP3SeekPlanner.makePlan(
+            source: file,
+            targetOutputFrame: targetFrame,
+            outputSampleRate: 44_100
+        ))
+        print(
+            "MP3_SEEK_VBR anchorByte=\(plan.anchorByteOffset) anchorFrame=\(plan.anchorFrameIndex) "
+                + "discard=\(plan.discardFrames) duration=\(plan.duration)"
+        )
+        XCTAssertEqual(plan.duration, 10.0, accuracy: 0.02)
+        XCTAssertGreaterThanOrEqual(plan.discardFrames, 4_608)
+        let window = WindowedByteSource(
+            base: file,
+            startOffset: plan.anchorByteOffset,
+            prefix: plan.headerPrefix
+        )
+        let decoder = try PCMDecoder(source: window, preferredFileTypeHint: kAudioFileMP3Type)
+        _ = try decoder.configure(sampleRate: 44_100, queryDuration: false)
+        let pcm = try readAfterDiscard(
+            decoder: decoder,
+            discardFrames: plan.discardFrames,
+            wantedFrames: 16_384
+        )
+        let start = Int(targetFrame)
+        XCTAssertEqual(pcm.frameCount, 16_384)
+        XCTAssertEqual(pcm.left, Array(reference.left[start..<(start + 16_384)]))
+        XCTAssertEqual(pcm.right, Array(reference.right[start..<(start + 16_384)]))
+    }
+
+    func testResampledCBRPlanMatches48kReferencePCM() throws {
+        let reference = try decodeReferenceFixture(markersFixture, sampleRate: 48_000)
+        XCTAssertEqual(reference.frameCount, 720_000)
+        let file = try FileByteSource(url: TestFixtures.url(markersFixture))
+        let targetFrame: Int64 = 348_000 // 7.25 s at 48 kHz
+        let plan = try XCTUnwrap(try MP3SeekPlanner.makePlan(
+            source: file,
+            targetOutputFrame: targetFrame,
+            outputSampleRate: 48_000
+        ))
+        print(
+            "MP3_SEEK_RESAMPLED anchorByte=\(plan.anchorByteOffset) anchorFrame=\(plan.anchorFrameIndex) "
+                + "discard=\(plan.discardFrames) duration=\(plan.duration) total=\(plan.totalTrimmedFrames)"
+        )
+        XCTAssertEqual(plan.duration, 15.0, accuracy: 0.02)
+        XCTAssertEqual(plan.totalTrimmedFrames, 720_000)
+        let window = WindowedByteSource(
+            base: file,
+            startOffset: plan.anchorByteOffset,
+            prefix: plan.headerPrefix
+        )
+        let decoder = try PCMDecoder(source: window, preferredFileTypeHint: kAudioFileMP3Type)
+        _ = try decoder.configure(sampleRate: 48_000, queryDuration: false)
+        let pcm = try readAfterDiscard(
+            decoder: decoder,
+            discardFrames: plan.discardFrames,
+            wantedFrames: 16_384
+        )
+        let start = Int(targetFrame)
+        XCTAssertEqual(pcm.frameCount, 16_384)
+        XCTAssertEqual(pcm.left, Array(reference.left[start..<(start + 16_384)]))
+        XCTAssertEqual(pcm.right, Array(reference.right[start..<(start + 16_384)]))
+    }
+
+    func testResampledVBRPlanMatches48kReferencePCM() throws {
+        let fixture = "markers_10s_vbr.mp3"
+        let reference = try decodeReferenceFixture(fixture, sampleRate: 48_000)
+        XCTAssertEqual(reference.frameCount, 480_000)
+        let file = try FileByteSource(url: TestFixtures.url(fixture))
+        let targetFrame: Int64 = 96_000 // 2.0 s at 48 kHz; aligned TOC anchor exists nearby
+        let plan = try XCTUnwrap(try MP3SeekPlanner.makePlan(
+            source: file,
+            targetOutputFrame: targetFrame,
+            outputSampleRate: 48_000
+        ))
+        print(
+            "MP3_SEEK_VBR_RESAMPLED anchorByte=\(plan.anchorByteOffset) anchorFrame=\(plan.anchorFrameIndex) "
+                + "discard=\(plan.discardFrames) duration=\(plan.duration) total=\(plan.totalTrimmedFrames)"
+        )
+        let window = WindowedByteSource(
+            base: file,
+            startOffset: plan.anchorByteOffset,
+            prefix: plan.headerPrefix
+        )
+        let decoder = try PCMDecoder(source: window, preferredFileTypeHint: kAudioFileMP3Type)
+        _ = try decoder.configure(sampleRate: 48_000, queryDuration: false)
+        let pcm = try readAfterDiscard(
+            decoder: decoder,
+            discardFrames: plan.discardFrames,
+            wantedFrames: 16_384
+        )
+        let start = Int(targetFrame)
+        XCTAssertEqual(pcm.frameCount, 16_384)
+        XCTAssertEqual(pcm.left, Array(reference.left[start..<(start + 16_384)]))
+        XCTAssertEqual(pcm.right, Array(reference.right[start..<(start + 16_384)]))
+    }
+
     func testFacadeRemoteMP3SeekUsesFastWindowAndMatchesReference() async throws {
+        try await verifyRemoteSeekUsesFastWindow(
+            fixture: markersFixture,
+            outputSampleRate: 44_100,
+            targetOutputFrame: 319_725,
+            expectedDuration: 15.0
+        )
+    }
+
+    func testFacadeRemoteVBRSeekUsesFastWindowAndMatchesReference() async throws {
+        try await verifyRemoteSeekUsesFastWindow(
+            fixture: "markers_10s_vbr.mp3",
+            outputSampleRate: 44_100,
+            targetOutputFrame: 209_475,
+            expectedDuration: 10.0
+        )
+    }
+
+    func testFacadeRemoteResampledSeekUsesFastWindowAndMatchesReference() async throws {
+        try await verifyRemoteSeekUsesFastWindow(
+            fixture: markersFixture,
+            outputSampleRate: 48_000,
+            targetOutputFrame: 348_000,
+            expectedDuration: 15.0
+        )
+    }
+
+    private func verifyRemoteSeekUsesFastWindow(
+        fixture: String,
+        outputSampleRate: Double,
+        targetOutputFrame: Int64,
+        expectedDuration: TimeInterval
+    ) async throws {
         let server = try LocalTestServer(rateBytesPerSecond: 64_000)
         defer { server.stop() }
-        let reference = try decodeReferenceFixture(markersFixture)
+        let reference = try decodeReferenceFixture(fixture, sampleRate: outputSampleRate)
         let player = DabPlayer(
             configuration: DabPlayerConfiguration(
                 startupBufferDuration: 0.02,
                 targetBufferDuration: 1.0,
-                outputSampleRate: 44_100,
+                outputSampleRate: outputSampleRate,
                 retryPolicy: RetryPolicy(maxRetries: 0, initialDelay: 0, maxDelay: 0)
             ),
             mode: .manualRendering
@@ -149,7 +314,7 @@ final class MP3SeekTests: XCTestCase {
         let recorder = EventRecorder()
         player.delegate = recorder
         let engine = try XCTUnwrap(player.engine)
-        let url = server.url(for: markersFixture)
+        let url = server.url(for: fixture)
         let entry = AudioEntry(id: "seek", resolver: { _ in .remote(url: url, headers: [:]) })
         player.play(entry)
         var playing = await waitUntil(timeout: 5.0) {
@@ -158,10 +323,9 @@ final class MP3SeekTests: XCTestCase {
         }
         XCTAssertTrue(playing)
         XCTAssertFalse(player.lastCurrentOpenUsedFastSeek)
-        XCTAssertEqual(player.duration, 15.0, accuracy: 0.02)
+        XCTAssertEqual(player.duration, expectedDuration, accuracy: 0.02)
 
-        let targetFrame: Int64 = 319_725
-        player.seek(to: Double(targetFrame) / 44_100)
+        player.seek(to: Double(targetOutputFrame) / outputSampleRate)
         XCTAssertEqual(player.state, .buffering(entryID: "seek"))
         playing = await waitUntil(timeout: 5.0) {
             if case .playing(let id) = player.state { return id == "seek" }
@@ -169,8 +333,8 @@ final class MP3SeekTests: XCTestCase {
         }
         XCTAssertTrue(playing)
         XCTAssertTrue(player.lastCurrentOpenUsedFastSeek)
-        XCTAssertEqual(player.duration, 15.0, accuracy: 0.02)
-        XCTAssertEqual(player.currentTime, Double(targetFrame) / 44_100, accuracy: 0.05)
+        XCTAssertEqual(player.duration, expectedDuration, accuracy: 0.02)
+        XCTAssertEqual(player.currentTime, Double(targetOutputFrame) / outputSampleRate, accuracy: 0.05)
 
         let wanted = 8_192
         let buffered = await waitUntil(timeout: 5.0) {
@@ -178,7 +342,7 @@ final class MP3SeekTests: XCTestCase {
         }
         XCTAssertTrue(buffered)
         let rendered = try renderPCM(player, totalFrames: wanted)
-        let start = Int(targetFrame)
+        let start = Int(targetOutputFrame)
         XCTAssertEqual(rendered.left, Array(reference.left[start..<(start + wanted)]))
         XCTAssertEqual(rendered.right, Array(reference.right[start..<(start + wanted)]))
 

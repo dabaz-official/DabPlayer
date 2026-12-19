@@ -10,9 +10,10 @@ app.
 > decoding, bounded Range streaming, buffering, pause/resume, seek,
 > volume/rate, ordered state/progress events, resolver/retry/cancellation —
 > preloaded gapless queue transitions with atomic ring handoff, loop modes,
-> non-interrupting queue edits, a bounded byte-range seek planner for LAME CBR
-> MP3, an opt-in metadata-less MP3 `assumeEncoderDelay` trimming policy with
-> optional `expectedDuration`, and Phase 3 effects/system integration:
+> non-interrupting queue edits, a bounded byte-range seek planner for LAME
+> `Info` CBR and `Xing` VBR MP3 (matching-rate and resampled output), an opt-in
+> metadata-less MP3 `assumeEncoderDelay` trimming policy with optional
+> `expectedDuration`, and Phase 3 effects/system integration:
 > parametric equalizer bands,
 > host-provided `AVAudioUnit` effect nodes, a mixed-output audio frame tap,
 > and an iOS `AVAudioSession` interruption/route-change coordinator.

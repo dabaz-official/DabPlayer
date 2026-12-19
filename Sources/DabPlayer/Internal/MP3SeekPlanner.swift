@@ -84,6 +84,7 @@ struct MP3SeekPlan: Sendable {
     let anchorFrameIndex: Int64
     let discardFrames: Int64
     let duration: TimeInterval
+    /// Trimmed output-timeline frames (in output sample rate) for the full stream.
     let totalTrimmedFrames: Int64
     let frameSamples: Int
     let bitrate: Int
@@ -104,27 +105,28 @@ enum MP3SeekPlannerError: Error, CustomStringConvertible, Sendable {
     }
 }
 
-/// Plans a byte-range MP3 seek for LAME CBR `Info` streams. The plan locates a
-/// frame boundary near the target using the bounded average frame length of
-/// balanced-padding CBR streams, then the caller opens a decoder over a
-/// windowed byte source and discards leading frames to the exact target frame.
+/// Plans a byte-range MP3 seek for LAME `Info` (CBR) and `Xing` (VBR) streams,
+/// including resampled output. The plan locates a frame boundary near the
+/// target (using CBR average frame length or the Xing TOC) on the decoder's
+/// output phase grid, then the caller opens a decoder over a windowed byte
+/// source and discards leading frames to the exact target frame.
 enum MP3SeekPlanner {
     private static let warmupFrames: Int64 = 4_608
     private static let maxLeadFrames: Int64 = 8
+    private static let maxLocateAttempts = 16
 
     static func makePlan(
         source: any ByteSource,
         targetOutputFrame: Int64,
         outputSampleRate: Double
     ) throws -> MP3SeekPlan? {
-        guard targetOutputFrame >= 0, outputSampleRate > 0,
+        guard targetOutputFrame >= 0,
+              let outputRate = integerRate(outputSampleRate),
               let info = try probe(source)
         else {
             return nil
         }
-        // Frame-exact window discard assumes 1:1 source/output sampling.
-        guard Double(info.sampleRate) == outputSampleRate else { return nil }
-        guard info.tagKind == "Info",
+        guard let tagKind = info.tagKind, tagKind == "Info" || tagKind == "Xing",
               let delay = info.encoderDelay,
               let padding = info.encoderPadding,
               let totalFrames = info.totalAudioFrames,
@@ -132,27 +134,237 @@ enum MP3SeekPlanner {
         else {
             return nil
         }
-        let trimmedFrames = totalFrames * Int64(info.frameSamples)
+        let trimmedSourceFrames = totalFrames * Int64(info.frameSamples)
             - Int64(delay)
             - Int64(padding)
-        guard trimmedFrames > 0, targetOutputFrame <= trimmedFrames else { return nil }
-        let targetRawSample = targetOutputFrame + Int64(delay)
-        let targetRawFrame = targetRawSample / Int64(info.frameSamples)
-        guard targetRawFrame < totalFrames else { return nil }
+        guard trimmedSourceFrames > 0 else { return nil }
+        let totalOutputFrames = Int64(
+            (Double(trimmedSourceFrames) * Double(outputRate) / Double(info.sampleRate)).rounded()
+        )
+        guard totalOutputFrames > 0, targetOutputFrame <= totalOutputFrames else { return nil }
+        let duration = Double(totalOutputFrames) / Double(outputRate)
 
-        let nominalAnchor = max(0, targetRawFrame - maxLeadFrames)
-        let rawTargetFrameOffset = targetRawSample % Int64(info.frameSamples)
-        let nominalDiscard = rawTargetFrameOffset
-            + (targetRawFrame - nominalAnchor) * Int64(info.frameSamples)
-        guard nominalDiscard >= warmupFrames else { return nil }
+        if tagKind == "Xing" {
+            return try makeVBRPlan(
+                source: source,
+                info: info,
+                delay: delay,
+                padding: padding,
+                totalFrames: totalFrames,
+                targetOutputFrame: targetOutputFrame,
+                outputRate: outputRate,
+                totalTrimmedOutputFrames: totalOutputFrames,
+                duration: duration
+            )
+        }
+        return try makeCBRPlan(
+            source: source,
+            info: info,
+            delay: delay,
+            padding: padding,
+            totalFrames: totalFrames,
+            targetOutputFrame: targetOutputFrame,
+            outputRate: outputRate,
+            totalTrimmedOutputFrames: totalOutputFrames,
+            duration: duration
+        )
+    }
 
+    private static func makeCBRPlan(
+        source: any ByteSource,
+        info: MP3StreamInfo,
+        delay: Int,
+        padding: Int,
+        totalFrames: Int64,
+        targetOutputFrame: Int64,
+        outputRate: Int,
+        totalTrimmedOutputFrames: Int64,
+        duration: TimeInterval
+    ) throws -> MP3SeekPlan? {
+        let frameSamples = Int64(info.frameSamples)
+        let sourceRate = Int64(info.sampleRate)
+        let outputRate64 = Int64(outputRate)
+        let targetRawSample = Double(targetOutputFrame) * Double(sourceRate) / Double(outputRate64)
+            + Double(delay)
+        let targetRawFrame = Int64(floor(targetRawSample / Double(frameSamples)))
+        let desiredAnchor = max(0, targetRawFrame - maxLeadFrames)
+        guard let anchorFrame = alignedAnchorFrame(
+            atMost: desiredAnchor,
+            frameSamples: info.frameSamples,
+            sourceRate: info.sampleRate,
+            outputRate: outputRate
+        ) else {
+            return nil
+        }
+        guard anchorFrame < totalFrames else { return nil }
+        guard let discard = outputDiscardFrames(
+            targetOutputFrame: targetOutputFrame,
+            anchorFrame: anchorFrame,
+            frameSamples: info.frameSamples,
+            delay: Int64(delay),
+            sourceRate: sourceRate,
+            outputRate: outputRate64
+        ) else {
+            return nil
+        }
+        guard discard >= warmupFrames, discard <= maxWarmupOutputFrames(info: info, outputRate: outputRate) else {
+            return nil
+        }
+        guard let anchorByte = try locateCBRFrameAnchor(
+            source: source,
+            info: info,
+            anchorFrameIndex: anchorFrame
+        ) else {
+            return nil
+        }
+        return buildPlan(
+            source: source,
+            info: info,
+            delay: delay,
+            padding: padding,
+            totalFrames: totalFrames,
+            anchorByteOffset: anchorByte,
+            anchorFrameIndex: anchorFrame,
+            discardFrames: discard,
+            totalTrimmedOutputFrames: totalTrimmedOutputFrames,
+            duration: duration
+        )
+    }
+
+    private static func makeVBRPlan(
+        source: any ByteSource,
+        info: MP3StreamInfo,
+        delay: Int,
+        padding: Int,
+        totalFrames: Int64,
+        targetOutputFrame: Int64,
+        outputRate: Int,
+        totalTrimmedOutputFrames: Int64,
+        duration: TimeInterval
+    ) throws -> MP3SeekPlan? {
+        guard let toc = info.toc, toc.count == 100 else { return nil }
+        let audioBytes = source.size - info.audioStartByte
+        guard audioBytes > 0 else { return nil }
+        let frameSamples = Int64(info.frameSamples)
+        let sourceRate = Int64(info.sampleRate)
+        let outputRate64 = Int64(outputRate)
+        let targetRawSample = Double(targetOutputFrame) * Double(sourceRate) / Double(outputRate64)
+            + Double(delay)
+        let targetRawFrame = Int64(floor(targetRawSample / Double(frameSamples)))
+        let desiredAnchor = max(0, targetRawFrame - maxLeadFrames)
+        let modulus = alignmentModulus(
+            frameSamples: info.frameSamples,
+            sourceRate: info.sampleRate,
+            outputRate: outputRate
+        )
+        let maxWarmup = maxWarmupOutputFrames(info: info, outputRate: outputRate)
+        var anchorFrame = (desiredAnchor / modulus) * modulus
+        var attempts = 0
+        while anchorFrame >= 0, attempts < maxLocateAttempts {
+            attempts += 1
+            if anchorFrame < totalFrames,
+               let discard = outputDiscardFrames(
+                   targetOutputFrame: targetOutputFrame,
+                   anchorFrame: anchorFrame,
+                   frameSamples: info.frameSamples,
+                   delay: Int64(delay),
+                   sourceRate: sourceRate,
+                   outputRate: outputRate64
+               ) {
+                if discard >= warmupFrames, discard <= maxWarmup,
+                   let anchorByte = try locateVBRFrameAnchor(
+                       source: source,
+                       info: info,
+                       toc: toc,
+                       anchorFrameIndex: anchorFrame,
+                       audioBytes: audioBytes
+                   ) {
+                    return buildPlan(
+                        source: source,
+                        info: info,
+                        delay: delay,
+                        padding: padding,
+                        totalFrames: totalFrames,
+                        anchorByteOffset: anchorByte,
+                        anchorFrameIndex: anchorFrame,
+                        discardFrames: discard,
+                        totalTrimmedOutputFrames: totalTrimmedOutputFrames,
+                        duration: duration
+                    )
+                }
+                if discard > maxWarmup { break }
+            }
+            anchorFrame -= modulus
+        }
+        return nil
+    }
+
+    private static func buildPlan(
+        source: any ByteSource,
+        info: MP3StreamInfo,
+        delay: Int,
+        padding: Int,
+        totalFrames: Int64,
+        anchorByteOffset: Int64,
+        anchorFrameIndex: Int64,
+        discardFrames: Int64,
+        totalTrimmedOutputFrames: Int64,
+        duration: TimeInterval
+    ) -> MP3SeekPlan? {
+        guard let firstFrame = info.firstFrameData,
+              let framesFieldOffset = info.framesFieldOffset,
+              let lameOffset = info.lameOffset
+        else {
+            return nil
+        }
+        var header = firstFrame
+        let windowFrames = totalFrames - anchorFrameIndex
+        let clampedFrames = UInt32(min(windowFrames, Int64(UInt32.max)))
+        writeUInt32(&header, at: framesFieldOffset, value: clampedFrames)
+        if let bytesFieldOffset = info.bytesFieldOffset {
+            let windowBytes = source.size - anchorByteOffset + Int64(header.count)
+            let clampedBytes = UInt32(min(max(0, windowBytes), Int64(UInt32.max)))
+            writeUInt32(&header, at: bytesFieldOffset, value: clampedBytes)
+        }
+        if let tocOffset = info.tocOffset {
+            for index in 0..<100 {
+                header[tocOffset + index] = 0
+            }
+        }
+        // The window starts at a frame boundary after the original encoder
+        // delay, so set LAME delay to 0 while keeping the original trailing
+        // padding so the decoder trims the end to the source timeline.
+        if lameOffset + 23 < header.count {
+            let packed = UInt32(padding & 0x0FFF)
+            header[lameOffset + 21] = UInt8((packed >> 16) & 0xFF)
+            header[lameOffset + 22] = UInt8((packed >> 8) & 0xFF)
+            header[lameOffset + 23] = UInt8(packed & 0xFF)
+        }
+        return MP3SeekPlan(
+            anchorByteOffset: anchorByteOffset,
+            anchorFrameIndex: anchorFrameIndex,
+            discardFrames: discardFrames,
+            duration: duration,
+            totalTrimmedFrames: totalTrimmedOutputFrames,
+            frameSamples: info.frameSamples,
+            bitrate: info.bitrate,
+            sampleRate: info.sampleRate,
+            headerPrefix: Data(header)
+        )
+    }
+
+    private static func locateCBRFrameAnchor(
+        source: any ByteSource,
+        info: MP3StreamInfo,
+        anchorFrameIndex: Int64
+    ) throws -> Int64? {
         let frameBytes = max(4, (info.versionRaw == 3
             ? 144 * info.bitrate / info.sampleRate
             : 72 * info.bitrate / info.sampleRate) + 1)
         let num = Int64(info.frameSamples) * Int64(info.bitrate)
         let den = Int64(8 * info.sampleRate)
         let averageBytes = Double(num) / Double(den)
-        let estimatedRelative = Double(nominalAnchor) * averageBytes
+        let estimatedRelative = Double(anchorFrameIndex) * averageBytes
         let estimatedByte = Double(info.audioStartByte) + estimatedRelative
         let margin = Int64(max(32, frameBytes * 6))
         let readStart = max(info.audioStartByte, Int64(estimatedByte.rounded()) - margin)
@@ -167,8 +379,8 @@ enum MP3SeekPlanner {
         }
         guard data.count > 8 else { return nil }
         let bytes = [UInt8](data)
+        var best: (offset: Int64, estimated: Int64)?
 
-        var candidates: [(byteOffset: Int64, frameIndex: Int64)] = []
         let lastPosition = bytes.count - 4
         var position = 0
         while position <= lastPosition {
@@ -190,78 +402,221 @@ enum MP3SeekPlanner {
                matches(third, info) {
                 let fileOffset = readStart + Int64(position)
                 let relative = Double(fileOffset - info.audioStartByte)
-                // Balanced-padding LAME CBR frame offsets stay within one byte
-                // of the rational average; the +0.98 offset resolves the floor.
                 let estimate = Int64(floor((relative + 0.98) * Double(den) / Double(num)))
-                if estimate >= 0, estimate < totalFrames,
-                   abs(estimate - nominalAnchor) <= 4 {
-                    candidates.append((fileOffset, estimate))
+                if estimate == anchorFrameIndex {
+                    let distance = abs(fileOffset - Int64(estimatedByte.rounded()))
+                    if best == nil || distance < abs(best!.offset - Int64(estimatedByte.rounded())) {
+                        best = (fileOffset, estimate)
+                    }
                 }
                 position += max(1, first.frameLength)
                 continue
             }
             position += 1
         }
+        return best?.offset
+    }
 
-        guard !candidates.isEmpty else { return nil }
-        var chosen: (byteOffset: Int64, frameIndex: Int64, discard: Int64)?
-        for candidate in candidates.sorted(by: {
-            abs($0.frameIndex - nominalAnchor) < abs($1.frameIndex - nominalAnchor)
-        }) {
-            let discard = targetRawSample - candidate.frameIndex * Int64(info.frameSamples)
-            guard candidate.frameIndex <= targetRawFrame,
-                  discard >= warmupFrames,
-                  discard <= nominalDiscard + Int64(info.frameSamples) * 2
-            else {
-                continue
-            }
-            chosen = (candidate.byteOffset, candidate.frameIndex, discard)
+    private static func locateVBRFrameAnchor(
+        source: any ByteSource,
+        info: MP3StreamInfo,
+        toc: [UInt8],
+        anchorFrameIndex: Int64,
+        audioBytes: Int64
+    ) throws -> Int64? {
+        let totalFrames = info.totalAudioFrames ?? 0
+        guard totalFrames > 0, anchorFrameIndex >= 0, anchorFrameIndex < totalFrames else {
+            return nil
+        }
+        func tocFrameIndex(_ index: Int) -> Int64 {
+            Int64(index) * totalFrames / 100
+        }
+        // Bracket the anchor with two TOC frame indices whose scaled byte
+        // values are distinct, then locate that chain and pick the anchor's
+        // frame within it.
+        var upperIndex: Int?
+        for index in 1..<100 where tocFrameIndex(index) >= anchorFrameIndex {
+            upperIndex = index
             break
         }
-        guard let chosen else { return nil }
-
-        guard let firstFrame = info.firstFrameData,
-              let framesFieldOffset = info.framesFieldOffset,
-              let lameOffset = info.lameOffset
+        guard let upperIndex else { return nil }
+        var lowerIndex = upperIndex - 1
+        while lowerIndex >= 0, toc[lowerIndex] >= toc[upperIndex] {
+            lowerIndex -= 1
+        }
+        guard lowerIndex >= 0, toc[lowerIndex] < toc[upperIndex] else { return nil }
+        let lowerFrameIndex = tocFrameIndex(lowerIndex)
+        let upperFrameIndex = tocFrameIndex(upperIndex)
+        let deltaToUpper = upperFrameIndex - lowerFrameIndex
+        let deltaToAnchor = anchorFrameIndex - lowerFrameIndex
+        guard deltaToUpper > 0, deltaToUpper < 100_000,
+              deltaToAnchor >= 0, deltaToAnchor <= deltaToUpper
         else {
             return nil
         }
-        var header = firstFrame
-        let windowFrames = totalFrames - chosen.frameIndex
-        let clampedFrames = UInt32(min(windowFrames, Int64(UInt32.max)))
-        writeUInt32(&header, at: framesFieldOffset, value: clampedFrames)
-        if let bytesFieldOffset = info.bytesFieldOffset {
-            let windowBytes = source.size - chosen.byteOffset + Int64(header.count)
-            let clampedBytes = UInt32(min(max(0, windowBytes), Int64(UInt32.max)))
-            writeUInt32(&header, at: bytesFieldOffset, value: clampedBytes)
+
+        func endRange(scaled: UInt8) -> (Int64, Int64) {
+            let value = Int64(scaled)
+            let low = (value * audioBytes + 255) / 256
+            let high = ((value + 1) * audioBytes + 255) / 256
+            return (low, high)
         }
-        if let tocOffset = info.tocOffset {
-            for index in 0..<100 {
-                header[tocOffset + index] = 0
+        let (lowLower, highLower) = endRange(scaled: toc[lowerIndex])
+        let (lowUpper, highUpper) = endRange(scaled: toc[upperIndex])
+        let maxFrameBytes = Int64(max(32, (info.versionRaw == 3
+            ? 144 * 320_000 / info.sampleRate
+            : 72 * 160_000 / info.sampleRate) + 1))
+        let readStartRelative = max(0, lowLower - maxFrameBytes * 2)
+        let readEndRelative = min(audioBytes, highUpper + maxFrameBytes * 2)
+        let count = Int(readEndRelative - readStartRelative)
+        guard count > 8, count <= 4_000_000 else { return nil }
+        let data: Data
+        do {
+            data = try source.read(
+                at: info.audioStartByte + readStartRelative,
+                count: count
+            )
+        } catch {
+            throw MP3SeekPlannerError.readFailed(String(describing: error))
+        }
+        guard data.count > 8 else { return nil }
+        let bytes = [UInt8](data)
+
+        var matches: [Int64] = []
+        var position = 0
+        let limit = bytes.count - 4
+        while position <= limit {
+            guard bytes[position] == 0xFF,
+                  let header = MP3FrameHeader.parse(bytes: bytes, offset: position),
+                  matchesVBR(header, info)
+            else {
+                position += 1
+                continue
+            }
+            // Collect the contiguous frame chain starting here.
+            var chain: [(position: Int, header: MP3FrameHeader)] = [(position, header)]
+            var cursor = position + header.frameLength
+            while cursor + 4 <= bytes.count,
+                  let nextHeader = MP3FrameHeader.parse(bytes: bytes, offset: cursor),
+                  matchesVBR(nextHeader, info) {
+                chain.append((cursor, nextHeader))
+                cursor += nextHeader.frameLength
+            }
+            let deltaUpper = Int(deltaToUpper)
+            if chain.count >= deltaUpper + 1 {
+                let deltaAnchor = Int(deltaToAnchor)
+                let upper = chain.count - deltaUpper
+                for chainIndex in 0..<upper {
+                    let lowerFrame = chain[chainIndex]
+                    let upperFrame = chain[chainIndex + deltaUpper]
+                    let lowerEnd = readStartRelative
+                        + Int64(lowerFrame.position + lowerFrame.header.frameLength)
+                    let upperEnd = readStartRelative
+                        + Int64(upperFrame.position + upperFrame.header.frameLength)
+                    if lowerEnd >= lowLower, lowerEnd < highLower,
+                       upperEnd >= lowUpper, upperEnd < highUpper {
+                        let anchorFrame = chain[chainIndex + deltaAnchor]
+                        matches.append(
+                            info.audioStartByte + readStartRelative + Int64(anchorFrame.position)
+                        )
+                    }
+                }
+            }
+            if chain.count >= 2 {
+                position = cursor > position ? cursor : position + 1
+            } else {
+                position += 1
             }
         }
-        // The window starts at a frame boundary after the original encoder
-        // delay, so set LAME delay to 0 while keeping the original trailing
-        // padding so the decoder trims the end to the source timeline.
-        if lameOffset + 23 < header.count {
-            let packed = UInt32(padding & 0x0FFF)
-            header[lameOffset + 21] = UInt8((packed >> 16) & 0xFF)
-            header[lameOffset + 22] = UInt8((packed >> 8) & 0xFF)
-            header[lameOffset + 23] = UInt8(packed & 0xFF)
-        }
+        // Ambiguous matches fall back to the scanning system seek to preserve
+        // exact frame positioning.
+        guard matches.count == 1 else { return nil }
+        return matches[0]
+    }
 
-        let duration = Double(trimmedFrames) / Double(info.sampleRate)
-        return MP3SeekPlan(
-            anchorByteOffset: chosen.byteOffset,
-            anchorFrameIndex: chosen.frameIndex,
-            discardFrames: chosen.discard,
-            duration: duration,
-            totalTrimmedFrames: trimmedFrames,
-            frameSamples: info.frameSamples,
-            bitrate: info.bitrate,
-            sampleRate: info.sampleRate,
-            headerPrefix: Data(header)
+    private static func integerRate(_ rate: Double) -> Int? {
+        guard rate > 0, rate.isFinite else { return nil }
+        let rounded = rate.rounded()
+        guard abs(rate - rounded) < 1e-6, rounded <= Double(Int32.max) else { return nil }
+        return Int(rounded)
+    }
+
+    private static func alignmentModulus(
+        frameSamples: Int,
+        sourceRate: Int,
+        outputRate: Int
+    ) -> Int64 {
+        // Windowed resampling uses a grid anchored at the window's first raw
+        // source sample. Require that grid to coincide with the full-stream
+        // raw output grid: anchorFrame * frameSamples * outputRate / sourceRate
+        // must be an integer.
+        let a = Int64(frameSamples) * Int64(outputRate)
+        let divisor = greatestCommonDivisor(a, Int64(sourceRate))
+        return Int64(sourceRate) / divisor
+    }
+
+    private static func alignedAnchorFrame(
+        atMost desired: Int64,
+        frameSamples: Int,
+        sourceRate: Int,
+        outputRate: Int
+    ) -> Int64? {
+        guard desired >= 0 else { return nil }
+        let modulus = alignmentModulus(
+            frameSamples: frameSamples,
+            sourceRate: sourceRate,
+            outputRate: outputRate
         )
+        return (desired / modulus) * modulus
+    }
+
+    private static func outputDiscardFrames(
+        targetOutputFrame: Int64,
+        anchorFrame: Int64,
+        frameSamples: Int,
+        delay: Int64,
+        sourceRate: Int64,
+        outputRate: Int64
+    ) -> Int64? {
+        let numerator = anchorFrame * Int64(frameSamples) * outputRate
+        guard numerator % sourceRate == 0 else { return nil }
+        let shiftFromRawStart = numerator / sourceRate
+        // AudioToolbox trims the leading encoder delay in the output timeline
+        // (rounded to output frames) when resampling; the same offset applies
+        // at the matching-rate limit (delayOut == delay).
+        let delayOutputFrames = Int64(
+            (Double(delay) * Double(outputRate) / Double(sourceRate)).rounded()
+        )
+        return targetOutputFrame - shiftFromRawStart + delayOutputFrames
+    }
+
+    private static func maxWarmupOutputFrames(
+        info: MP3StreamInfo,
+        outputRate: Int
+    ) -> Int64 {
+        let extra = Int64(
+            (64.0 * Double(info.frameSamples) * Double(outputRate) / Double(info.sampleRate)).rounded()
+        )
+        return warmupFrames + extra
+    }
+
+    private static func greatestCommonDivisor(_ a: Int64, _ b: Int64) -> Int64 {
+        var x = abs(a)
+        var y = abs(b)
+        while y != 0 {
+            let remainder = x % y
+            x = y
+            y = remainder
+        }
+        return x
+    }
+
+    private static func matchesVBR(_ header: MP3FrameHeader, _ info: MP3StreamInfo) -> Bool {
+        header.versionRaw == info.versionRaw
+            && header.layerBits == 1
+            && header.sampleRate == info.sampleRate
+            && header.channelMode == info.channelMode
+            && header.bitrate > 0
     }
 
     private static func matches(_ header: MP3FrameHeader, _ info: MP3StreamInfo) -> Bool {

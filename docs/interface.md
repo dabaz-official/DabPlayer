@@ -1,7 +1,8 @@
 # DabPlayer Interface Draft
 
 > **Status:** Phase 3 implementation draft. The single-entry core, preloaded
-> gapless linear queue transitions, bounded byte-range MP3 seek, built-in
+> gapless linear queue transitions, bounded byte-range MP3 seek (CBR/VBR,
+> matching-rate and resampled output), built-in
 > parametric equalizer, custom effect units, mixed-output audio tap, and iOS
 > interruption/route-change coordinator are implemented; device-level
 > real-time validation and the remaining questions below are follow-ups. Exact
@@ -183,10 +184,11 @@ public protocol DabPlayerDelegate: AnyObject {
   unavailable or no entry is active. Seeking during playback transitions
   through `.buffering` and back to `.playing`; seeking while paused settles in
   `.paused` at the new position. M4A uses its `moov` sample table for direct
-  Range access. Phase 2 adds a byte-range windowed-decode seek for LAME `Info`
-  CBR MP3 when output/source sample rates match; VBR/untagged MP3 and
-  mismatched sample rates fall back to the system callback seek (which scans
-  compressed bytes forward).
+  Range access. The byte-range windowed-decode planner covers LAME `Info` CBR
+  and `Xing` VBR MP3 at matching or resampled integer output sample rates;
+  metadata-less/untagged MP3, unlocatable VBR anchors, and non-integer output
+  rates fall back to the system callback seek (which scans compressed bytes
+  forward).
 - **Phase 2 status:** single-entry trimming/decoding and queue joins are
   frame-accurate through AudioToolbox. The next entry is preloaded into a
   second bounded ring and the render callback atomically switches from the
@@ -391,11 +393,13 @@ Resolved by Phase 0:
 - **Trimming and gapless:** system `ExtAudioFile` honors LAME `Info` and M4A
   trim metadata; untagged MP3 requires the documented opt-in assumption.
 - **Seek accuracy:** frame-exact on the tested MP3 and M4A fixtures. M4A uses
-  `moov` Range access; Phase 2 adds a bounded byte-range planner/windowed
-  decoder for LAME `Info` CBR MP3 at matching output/source sample rates
-  (36,361 bytes / 5 GETs to target PCM in the 15 s fixture versus 114,688 /
-  14 GETs scanning via system callbacks). Other MP3 cases fall back to the
-  scanned callback seek.
+  `moov` Range access; the bounded byte-range planner/windowed decoder covers
+  LAME `Info` CBR and `Xing` VBR MP3, including resampled integer output rates
+  (36,361 bytes / 5 GETs to target PCM in the 15 s CBR fixture versus 114,688 /
+  14 GETs scanning via system callbacks; VBR planning alone is 24,576 bytes /
+  3 GETs). Unsupported or ambiguous MP3 cases fall back to the scanned
+  callback seek. Resampled duration reporting scales `ExtAudioFile`'s native
+  file-length frames onto the client output rate.
 
 Implemented in Phase 1 (from the Phase 0 proposals):
 
@@ -423,8 +427,9 @@ Still open for later phases:
 - `prefetch` resolve reasons (preloading currently uses the entry
   source/resolver directly) and ICY `metadata` events are not emitted yet.
 - `assumeEncoderDelay` is implemented for metadata-less MP3 as documented
-  above; VBR/resampled MP3 byte-range seek fast paths remain follow-ups
-  (current fast planner covers matching-rate LAME CBR only).
+  above; the VBR/resampled byte-range seek planner is implemented for
+  tagged `Xing`/`Info` streams, while metadata-less MP3 and ambiguous VBR
+  anchors still fall back to the scanned callback seek.
 - Which format needs its own demux path (FLAC, Ogg Vorbis) and whether it stays
   in the core or an optional product.
 - `rate` lives in the core facade (0.25...4.0, via `AVAudioUnitTimePitch` when
