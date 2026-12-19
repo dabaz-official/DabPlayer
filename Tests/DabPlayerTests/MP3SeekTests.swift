@@ -167,6 +167,50 @@ final class MP3SeekTests: XCTestCase {
         XCTAssertEqual(pcm.right, Array(reference.right[start..<(start + wanted)]))
     }
 
+    func testInfoTagWithFFmpegEncoderNameUsesPlanAndMatchesReference() throws {
+        let fixtureName = markersFixture
+        var data = try Data(contentsOf: TestFixtures.url(fixtureName))
+        let searchLimit = min(data.count, 2_048)
+        let range = data.startIndex..<(data.startIndex + searchLimit)
+        guard let lameRange = data.range(of: Data("LAME".utf8), options: [], in: range) else {
+            XCTFail("fixture should contain a LAME tag")
+            return
+        }
+        data.replaceSubrange(lameRange, with: Data("Lavc".utf8))
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dabplayer-lavc-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("lavc-info.mp3")
+        try data.write(to: url)
+
+        let reference = try decodeReferenceFixture(fixtureName)
+        let targetFrame: Int64 = 319_725
+        let source = try FileByteSource(url: url)
+        let plan = try XCTUnwrap(try MP3SeekPlanner.makePlan(
+            source: source,
+            targetOutputFrame: targetFrame,
+            outputSampleRate: 44_100
+        ))
+        XCTAssertEqual(plan.duration, 15.0, accuracy: 0.02)
+        let window = WindowedByteSource(
+            base: source,
+            startOffset: plan.anchorByteOffset,
+            prefix: plan.headerPrefix
+        )
+        let decoder = try PCMDecoder(source: window, preferredFileTypeHint: kAudioFileMP3Type)
+        _ = try decoder.configure(sampleRate: 44_100, queryDuration: false)
+        let pcm = try readAfterDiscard(
+            decoder: decoder,
+            discardFrames: plan.discardFrames,
+            wantedFrames: 8_192
+        )
+        let start = Int(targetFrame)
+        XCTAssertEqual(pcm.frameCount, 8_192)
+        XCTAssertEqual(pcm.left, Array(reference.left[start..<(start + 8_192)]))
+        XCTAssertEqual(pcm.right, Array(reference.right[start..<(start + 8_192)]))
+    }
+
     func testPlannerOverLocalHTTPUsesBoundedSeekBytes() throws {
         let server = try LocalTestServer()
         defer { server.stop() }

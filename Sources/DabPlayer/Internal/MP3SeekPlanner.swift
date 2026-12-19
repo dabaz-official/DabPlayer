@@ -180,13 +180,16 @@ enum MP3SeekPlanner {
             )
         }
         guard let tagKind = info.tagKind, tagKind == "Info" || tagKind == "Xing",
-              let delay = info.encoderDelay,
-              let padding = info.encoderPadding,
               let totalFrames = info.totalAudioFrames,
               totalFrames > 0
         else {
             return nil
         }
+        // Info/Xing streams without a LAME extension (for example FFmpeg's
+        // `Info` tag) carry no delay/padding fields; AudioToolbox plays those
+        // frames untrimmed, so their timeline uses zero trim values.
+        let delay = info.encoderDelay ?? 0
+        let padding = info.encoderPadding ?? 0
         let trimmedSourceFrames = totalFrames * Int64(info.frameSamples)
             - Int64(delay)
             - Int64(padding)
@@ -380,8 +383,7 @@ enum MP3SeekPlanner {
             )
         }
         guard let firstFrame = info.firstFrameData,
-              let framesFieldOffset = info.framesFieldOffset,
-              let lameOffset = info.lameOffset
+              let framesFieldOffset = info.framesFieldOffset
         else {
             return nil
         }
@@ -402,7 +404,7 @@ enum MP3SeekPlanner {
         // The window starts at a frame boundary after the original encoder
         // delay, so set LAME delay to 0 while keeping the original trailing
         // padding so the decoder trims the end to the source timeline.
-        if lameOffset + 23 < header.count {
+        if let lameOffset = info.lameOffset, lameOffset + 23 < header.count {
             let packed = UInt32(padding & 0x0FFF)
             header[lameOffset + 21] = UInt8((packed >> 16) & 0xFF)
             header[lameOffset + 22] = UInt8((packed >> 8) & 0xFF)
@@ -680,10 +682,12 @@ enum MP3SeekPlanner {
     }
 
     private static func matchesVBR(_ header: MP3FrameHeader, _ info: MP3StreamInfo) -> Bool {
+        // The Xing/Info header frame can use a different channel mode than
+        // the audio frames that follow it (FFmpeg writes a stereo Info frame
+        // ahead of joint-stereo audio), so channel mode is not compared here.
         header.versionRaw == info.versionRaw
             && header.layerBits == 1
             && header.sampleRate == info.sampleRate
-            && header.channelMode == info.channelMode
             && header.bitrate > 0
     }
 
@@ -692,7 +696,6 @@ enum MP3SeekPlanner {
             && header.layerBits == 1
             && header.bitrate == info.bitrate
             && header.sampleRate == info.sampleRate
-            && header.channelMode == info.channelMode
     }
 
     static func probe(_ source: any ByteSource) throws -> MP3StreamInfo? {
@@ -805,18 +808,33 @@ enum MP3SeekPlanner {
         var padding: Int?
         var hasLame = false
         var lameOffset: Int?
-        if cursor + 24 <= frameBytes.count,
-           frameBytes[cursor] == 0x4C, // 'L'
-           frameBytes[cursor + 1] == 0x41, // 'A'
-           frameBytes[cursor + 2] == 0x4D, // 'M'
-           frameBytes[cursor + 3] == 0x45 { // 'E'
-            hasLame = true
+        let encoderLength = min(9, frameBytes.count - cursor)
+        let encoderName: String
+        if encoderLength > 0 {
+            encoderName = String(bytes: frameBytes[cursor..<(cursor + encoderLength)], encoding: .ascii) ?? ""
+        } else {
+            encoderName = ""
+        }
+        let usesLameLayout = encoderName.hasPrefix("LAME") || encoderName.hasPrefix("Lav")
+        if usesLameLayout, cursor + 24 <= frameBytes.count {
+            if encoderName.hasPrefix("LAME") {
+                hasLame = true
+            }
+            // FFmpeg's `Lavc`/`Lavf` tag keeps the LAME extension layout
+            // (including encoder delay/padding at +21...+23) even though the
+            // encoder name is not "LAME"; AudioToolbox still honors them.
             lameOffset = cursor
             let packed = UInt32(frameBytes[cursor + 21]) << 16
                 | UInt32(frameBytes[cursor + 22]) << 8
                 | UInt32(frameBytes[cursor + 23])
-            delay = Int(packed >> 12)
-            padding = Int(packed & 0x0FFF)
+            let candidateDelay = Int(packed >> 12)
+            let candidatePadding = Int(packed & 0x0FFF)
+            if candidateDelay <= 5_760, candidatePadding <= 5_760 {
+                delay = candidateDelay
+                padding = candidatePadding
+            } else {
+                lameOffset = nil
+            }
         }
         return MP3StreamInfo(
             versionRaw: firstHeader.versionRaw,

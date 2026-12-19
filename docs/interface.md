@@ -240,6 +240,9 @@ public protocol DabPlayerDelegate: AnyObject {
   LAME `Info` CBR, `Xing` VBR, and untagged CBR MP3 at matching or resampled
   integer output sample rates; untagged CBR duration is estimated from the
   first frame's bitrate and file length instead of scanning the stream.
+  Info/Xing frames using FFmpeg encoder names (`Lavc`/`Lavf`) carry the
+  LAME-layout delay/padding bytes and are treated accordingly; the header
+  frame's channel mode does not need to match the audio frames.
   Untagged streams that fail CBR frame validation, unlocatable VBR anchors,
   and non-integer output rates fall back to the system callback seek (which
   scans compressed bytes forward); when `assumeEncoderDelay` is enabled for an

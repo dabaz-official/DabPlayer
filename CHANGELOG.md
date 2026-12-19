@@ -21,7 +21,10 @@ its git tag.
   duration is estimated from the first frame's bitrate and file length, and
   its seek uses a bounded frame-anchor window plan instead of scanning the
   compressed stream; invalid or ambiguous untagged streams still fall back to
-  the system seek path.
+  the system seek path. Info/Xing frames written by FFmpeg (`Lavc`/`Lavf`
+  encoder names) are recognized as using the LAME delay/padding extension
+  layout, and header-frame channel mode differences from the following audio
+  frames no longer reject valid anchors.
 - Seeking reuses the active entry's resolved source and byte-range source
   (including its block cache), and retargets the current PCM ring on the
   running audio graph instead of stopping and rebuilding `AVAudioEngine`. A
