@@ -385,6 +385,77 @@ final class DabPlayerTests: XCTestCase {
         XCTAssertTrue(recorder.failures.isEmpty)
     }
 
+    func testPlayFromStartTimeBeginsAtRequestedOffset() async throws {
+        let fixtureName = "pair_a_lame.mp3"
+        let expected = try decodeReferenceFixture(fixtureName)
+        let player = DabPlayer(configuration: manualConfiguration(), mode: .manualRendering)
+        let recorder = EventRecorder()
+        player.delegate = recorder
+        let engine = try XCTUnwrap(player.engine)
+        let startTime = 0.25
+
+        player.play(
+            AudioEntry(id: "from", source: .file(url: TestFixtures.url(fixtureName))),
+            from: startTime
+        )
+        XCTAssertEqual(player.state, .loading(entryID: "from"))
+
+        let playing = await waitUntil {
+            if case .playing(let id) = player.state { return id == "from" }
+            return false
+        }
+        XCTAssertTrue(playing)
+        XCTAssertEqual(player.currentTime, startTime, accuracy: 0.02)
+
+        let targetFrame = Int((startTime * 44_100).rounded())
+        let remainingFrames = expected.frameCount - targetFrame
+        let buffered = await waitUntil {
+            engine.framesWritten >= UInt64(remainingFrames)
+        }
+        XCTAssertTrue(buffered)
+
+        let rendered = try render(player, totalFrames: remainingFrames)
+        XCTAssertEqual(
+            maxAbsDiff(rendered.left, Array(expected.left[targetFrame..<expected.frameCount])),
+            0,
+            accuracy: 1e-6
+        )
+        XCTAssertEqual(
+            maxAbsDiff(rendered.right, Array(expected.right[targetFrame..<expected.frameCount])),
+            0,
+            accuracy: 1e-6
+        )
+        let stopped = await waitUntil { player.state == .stopped }
+        XCTAssertTrue(stopped)
+        XCTAssertEqual(recorder.entryChangeIDs, ["from", nil])
+        XCTAssertTrue(recorder.failures.isEmpty)
+    }
+
+    func testResolverLocalizedErrorIsPreserved() async throws {
+        struct SampleResolverError: LocalizedError {
+            var errorDescription: String? { "需要登录后才能播放" }
+        }
+        let player = DabPlayer(configuration: manualConfiguration(), mode: .manualRendering)
+        let recorder = EventRecorder()
+        player.delegate = recorder
+        player.play(AudioEntry(id: "login", resolver: { _ in
+            throw SampleResolverError()
+        }))
+        let failed = await waitUntil {
+            if case .failed = player.state { return true }
+            return false
+        }
+        XCTAssertTrue(failed)
+        guard case .failed(let entryID, let error) = player.state else {
+            XCTFail("expected terminal resolver failure")
+            return
+        }
+        XCTAssertEqual(entryID, "login")
+        XCTAssertEqual(error.code, .resolverFailed)
+        XCTAssertEqual(error.underlyingLocalizedDescription, "需要登录后才能播放")
+        XCTAssertTrue(error.underlyingDescription?.contains("SampleResolverError") == true)
+    }
+
     func testStaleResolverIsCancelledWhenPlaybackIsReplaced() async throws {
         let player = DabPlayer(configuration: manualConfiguration(), mode: .manualRendering)
         let recorder = EventRecorder()

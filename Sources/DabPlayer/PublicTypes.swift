@@ -236,13 +236,23 @@ public struct PlayerError: Error, Sendable, Equatable {
     /// Optional diagnostic detail from the underlying failure; may be
     /// implementation-specific and should not be shown as primary UI copy.
     public let underlyingDescription: String?
+    /// Optional localized description reported by the underlying failure (for
+    /// example a resolver's `LocalizedError.errorDescription`). Hosts may use
+    /// it as their user-facing error copy when present.
+    public let underlyingLocalizedDescription: String?
 
     /// Creates a structured playback error. `underlyingDescription` is
     /// diagnostic detail and should not be used as primary UI copy.
-    public init(code: Code, message: String, underlyingDescription: String? = nil) {
+    public init(
+        code: Code,
+        message: String,
+        underlyingDescription: String? = nil,
+        underlyingLocalizedDescription: String? = nil
+    ) {
         self.code = code
         self.message = message
         self.underlyingDescription = underlyingDescription
+        self.underlyingLocalizedDescription = underlyingLocalizedDescription
     }
 }
 

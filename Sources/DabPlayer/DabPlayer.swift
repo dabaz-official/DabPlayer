@@ -11,6 +11,7 @@ private struct ManagedRingState {
     var seekStartFrame: Int64
     var pendingPaused: Bool
     var seekSettlePending: Bool
+    var pendingInitialStartTime: TimeInterval?
     var duration: TimeInterval = 0
     var isSeekable = false
     var startupReady = false
@@ -209,6 +210,27 @@ public final class DabPlayer {
             baseTime: 0,
             paused: false,
             isSeek: false
+        )
+    }
+
+    /// Replace the queue with `entry` and start at `time` seconds when the
+    /// opened source is seekable. The requested position is clamped to the
+    /// opened duration; non-finite or negative values start from zero. When
+    /// the source is not seekable or its duration is unknown, playback starts
+    /// from zero. The player opens the source first and restarts the entry at
+    /// the resolved frame before audible startup, so the beginning is not
+    /// played.
+    public func play(_ entry: AudioEntry, from time: TimeInterval) {
+        queueEntries = [entry]
+        queueIndex = 0
+        let requested = time.isFinite ? max(0, time) : 0
+        startEntry(
+            entry,
+            startFrame: 0,
+            baseTime: 0,
+            paused: false,
+            isSeek: false,
+            pendingInitialStartTime: requested > 0 ? requested : nil
         )
     }
 
@@ -554,6 +576,7 @@ public final class DabPlayer {
             seekStartFrame: 0,
             pendingPaused: false,
             seekSettlePending: false,
+            pendingInitialStartTime: nil,
             plannedQueueIndex: plannedIndex
         )
         let producer = PlaybackProducer(
@@ -583,7 +606,8 @@ public final class DabPlayer {
         startFrame: Int64,
         baseTime: TimeInterval,
         paused: Bool,
-        isSeek: Bool
+        isSeek: Bool,
+        pendingInitialStartTime: TimeInterval? = nil
     ) {
         resetManagedSessionForNewEntry()
 
@@ -651,7 +675,8 @@ public final class DabPlayer {
             seekBaseTime: baseTime,
             seekStartFrame: startFrame,
             pendingPaused: paused,
-            seekSettlePending: isSeek
+            seekSettlePending: isSeek,
+            pendingInitialStartTime: pendingInitialStartTime
         )
         let producer = PlaybackProducer(
             entry: entry,
@@ -688,7 +713,30 @@ public final class DabPlayer {
             guard var state = managed[eventToken] else { return }
             state.duration = max(0, openedDuration)
             state.isSeekable = seekable
-            managed[eventToken] = state
+            if let requested = state.pendingInitialStartTime {
+                state.pendingInitialStartTime = nil
+                managed[eventToken] = state
+                if eventToken == currentToken {
+                    duration = state.duration
+                    isSeekable = state.isSeekable
+                    if state.isSeekable, state.duration > 0 {
+                        let clamped = min(max(requested, 0), state.duration)
+                        if clamped > 0 {
+                            let targetFrame = Int64((clamped * sampleRate).rounded())
+                            startEntry(
+                                state.entry,
+                                startFrame: targetFrame,
+                                baseTime: clamped,
+                                paused: state.pendingPaused,
+                                isSeek: true
+                            )
+                            return
+                        }
+                    }
+                }
+            } else {
+                managed[eventToken] = state
+            }
             if eventToken == currentToken {
                 duration = state.duration
                 isSeekable = state.isSeekable

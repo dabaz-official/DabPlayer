@@ -360,11 +360,20 @@ final class PlaybackProducer: @unchecked Sendable {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
+                let localizedDescription: String? = {
+                    if let localizedError = error as? LocalizedError,
+                       let description = localizedError.errorDescription {
+                        return description
+                    }
+                    let description = error.localizedDescription
+                    return description.isEmpty ? nil : description
+                }()
                 throw PlaybackFailure(
                     playerError: PlayerError(
                         code: .resolverFailed,
                         message: "AudioEntry resolver failed",
-                        underlyingDescription: String(describing: error)
+                        underlyingDescription: String(describing: error),
+                        underlyingLocalizedDescription: localizedDescription
                     ),
                     retryable: true
                 )

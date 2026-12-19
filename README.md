@@ -5,7 +5,7 @@ the path from a remote or local audio resource to decoded PCM and speaker
 output; catalog, metadata, queue policy, persistence, and UI stay in the host
 app.
 
-> **Status:** v1.0 public API contract (see
+> **Status:** v1.1 public API contract (see
 > [`CHANGELOG.md`](CHANGELOG.md) and the versioning policy in
 > [`docs/interface.md`](docs/interface.md)). The production package at the
 > repository root implements the single-entry core — local/remote MP3, AAC/M4A,
@@ -96,7 +96,7 @@ sequence, event/time semantics, error handling, and ownership rules.
 
 ## Documents
 
-- [`docs/interface.md`](docs/interface.md) — v1.0 public API contract,
+- [`docs/interface.md`](docs/interface.md) — v1.1 public API contract,
   behavior, and version policy
 - [`docs/host-integration.md`](docs/host-integration.md) — host setup,
   transport/event handling, and ownership boundaries

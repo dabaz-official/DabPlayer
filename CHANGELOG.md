@@ -5,6 +5,19 @@ this file. Versions follow the semantic-versioning policy in
 [`docs/interface.md`](docs/interface.md); a package release is identified by
 its git tag.
 
+## 1.1.0 - 2026-12-19
+
+### Added
+
+- `DabPlayer.play(_:from:)` starts a single entry at a requested time. The
+  player opens the source, clamps the position to the opened duration, and
+  restarts at the resolved frame before audible startup when the source is
+  seekable; non-seekable or zero-duration sources start from zero.
+- `PlayerError.underlyingLocalizedDescription` carries the localized message
+  from an underlying failure when available, including a resolver's
+  `LocalizedError.errorDescription`, so hosts can preserve their existing
+  user-facing error copy.
+
 ## 1.0.0 - 2026-12-19
 
 Initial v1.0 public API contract for the standalone Swift package (iOS 15+,

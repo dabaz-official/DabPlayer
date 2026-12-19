@@ -1,6 +1,6 @@
 # Host Integration Guide
 
-- **Applies to:** DabPlayer v1.0 public API contract
+- **Applies to:** DabPlayer v1.1 public API contract
   ([`interface.md`](interface.md), [`CHANGELOG.md`](../CHANGELOG.md))
 - **Audience:** host apps such as DabMusic integrating the Swift package
 
@@ -56,9 +56,12 @@ final class PlaybackController: DabPlayerDelegate {
 }
 ```
 
-For a local file, construct `AudioEntry(id: id, source: .file(url: url))`
-directly. Either `source` or `resolver` must be present; playing an entry with
-neither is a terminal `.invalidSource` failure.
+- `play(_:from:)` starts at a requested position without playing the start of
+  the source. Use it for a restored session position and other initial seeks
+  that must not emit audio from zero.
+- For a local file, construct `AudioEntry(id: id, source: .file(url: url))`
+  directly. Either `source` or `resolver` must be present; playing an entry with
+  neither is a terminal `.invalidSource` failure.
 
 ## Sources and resolvers
 
@@ -118,7 +121,9 @@ neither is a terminal `.invalidSource` failure.
   `RetryPolicy` while state stays `.buffering` where applicable. Terminal
   failures emit `.failed(entryID:error:)` and require a new transport command
   from the host. `PlayerError.code` is the coarse host-facing category;
-  `underlyingDescription` is diagnostic detail, not primary UI copy.
+  `underlyingDescription` is diagnostic detail, not primary UI copy;
+  `underlyingLocalizedDescription` preserves a localized message from the
+  underlying failure (for example a resolver's `LocalizedError`) when present.
 - `queueEnded` fires once when a `.off` queue finishes; state becomes
   `.stopped` and `currentEntryChanged(nil)` follows if an entry was active.
 - `metadata` currently carries ICY snapshots for sequential streams only.
@@ -193,7 +198,7 @@ while preserving source format, EQ, and tap.
 
 - Run `./Scripts/verify.sh build test tsan ios` before shipping a host change
   that depends on new package behavior.
-- Treat only the public surface listed under "Versioning and v1.0 public API
+- Treat only the public surface listed under "Versioning and public API
   contract" in [`interface.md`](interface.md) as stable; internal headers and
   `Spike/` are not.
 - Link hosts to the format and validation limits in

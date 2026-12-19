@@ -1,6 +1,6 @@
 # DabPlayer Interface Contract
 
-> **Status:** v1.0 public API contract (see
+> **Status:** v1.1 public API contract (see
 > [`CHANGELOG.md`](../CHANGELOG.md)). The single-entry core, preloaded gapless
 > linear queue transitions, bounded byte-range MP3 seek (CBR/VBR,
 > matching-rate and resampled output), sequential ICY HTTP streaming with
@@ -97,6 +97,7 @@ public final class DabPlayer {
     public var loopMode: LoopMode { get set }
 
     public func play(_ entry: AudioEntry)
+    public func play(_ entry: AudioEntry, from time: TimeInterval)
     public func setQueue(_ entries: [AudioEntry], startingAt index: Int)
     public func appendToQueue(_ entries: [AudioEntry])
     public func replaceUpcoming(_ entries: [AudioEntry])
@@ -112,7 +113,11 @@ public final class DabPlayer {
 
 Transport methods are synchronous requests; loading and resolution happen
 asynchronously and report through state and events. Calling `play` replaces the
-queue with the given entry and starts it. `setQueue` replaces the queue and
+queue with the given entry and starts it. `play(_:from:)` does the same at a
+requested start time: after opening the source it clamps the value to the
+opened duration and restarts at the resolved frame before audible startup when
+the source is seekable; non-finite or negative values, non-seekable sources, and
+unknown durations start from zero. `setQueue` replaces the queue and
 starts the entry at `startingAt`. `appendToQueue` and `replaceUpcoming` never
 interrupt the current entry.
 
@@ -323,11 +328,16 @@ public struct PlayerError: Error, Sendable, Equatable {
     public let code: Code
     public let message: String
     public let underlyingDescription: String?
+    public let underlyingLocalizedDescription: String?
 }
 ```
 
-Errors are structured, never `NSError` in the public API. Recoverable retry
-attempts stay internal; only terminal failures become `.failed`.
+Errors are structured, never `NSError` in the public API.
+`underlyingDescription` remains diagnostic detail; `underlyingLocalizedDescription`
+carries a localized message from the underlying failure when available (for
+example a resolver's `LocalizedError.errorDescription`), suitable for host
+error copy. Recoverable retry attempts stay internal; only terminal failures
+become `.failed`.
 
 ## Effects and audio tap (Phase 3)
 
@@ -440,7 +450,7 @@ The integration sequence and a minimal Swift example are in
   parameter updates remain follow-ups. The internal graph leaves insertion
   points above the mixer.
 
-## Versioning and v1.0 public API contract
+## Versioning and public API contract
 
 - **Stable surface:** `DabPlayer`, `DabPlayerDelegate`, `AudioEntry`,
   `AudioSource`, `ResolveReason`, `LoopMode`, `PlayerState`, `PlayerEvent`,
@@ -455,6 +465,9 @@ The integration sequence and a minimal Swift example are in
   do not alter the contract are patches. Prefer deprecating before removal and
   record public changes in [`CHANGELOG.md`](../CHANGELOG.md). The package
   version is delivered by the corresponding git tag/release.
+- **v1.1 additive:** `DabPlayer.play(_:from:)` and
+  `PlayerError.underlyingLocalizedDescription` keep the v1.0 surface and
+  documented behavior intact.
 - **v1.0 scope:** MP3 (MPEG Layer III), AAC/M4A, and native FLAC through
   AudioToolbox; local files and fixed-length HTTP Range remote sources;
   sequential ICY streams with metadata snapshots; preloaded gapless linear
@@ -463,7 +476,7 @@ The integration sequence and a minimal Swift example are in
   host `AVAudioUnit` effects, and mixed-output audio tap; resolver, retry,
   cancellation, structured events/errors, and the iOS interruption/route
   coordinator. Release defaults are those documented in this file.
-- **Non-goals / host-owned in v1.0:** Ogg Vorbis (deferred per ADR 0002),
+- **Non-goals / host-owned:** Ogg Vorbis (deferred per ADR 0002),
   AirPlay 2 protocol or route implementation, custom multichannel/spatial
   rendering, embedded tag/artwork/lyrics/Now Playing, audio-session policy and
   route-picker UI, crossfade/beat-aware AutoMix/second deck, and
