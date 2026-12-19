@@ -121,6 +121,32 @@ milliseconds); route switching is recovery, not sample-continuous playback.
   manual listening check. Note that macOS reports an AirPods input side at
   24 kHz; DabPlayer is output-only and did not open the microphone.
 
+## Interactive real-file Bluetooth session (AirPods Pro)
+
+A manual listening session played a local 92.05 s, 320 kbps stereo MP3
+(`Lu.mp3`) through the public real-time `DabPlayer` on AirPods Pro (Bluetooth,
+48 kHz default output, volume 0.8, single-track loop). The temporary command
+harness and logs were removed after the session; route/state observations and
+listener confirmations were recorded. Playback stayed in `playing` (or the
+explicitly requested `paused` state) with `failures=0` across every transition.
+
+| Interactive check | Observed result |
+|---|---|
+| Pause / resume | paused at ~21.56 s and later ~42.19 s; resume continued from the same position; each pause call took effect within ~30 ms in the harness log |
+| Seek while playing | seek to 60.0 s and back to 20.0 s produced `playing → buffering → playing` in ~57 ms and ~74 ms respectively, with progress at the target and no failure |
+| Remove both AirPods (not placed in case) while playing | system route changed `AirPods@48000 → MacBook Pro Speakers@44100`; player stayed `playing`, progress continued, `failures=0` |
+| Wear AirPods again | system route automatically returned to `DabPods Pro@48000`; music continued and progress advanced, no manual route operation |
+| Bluetooth Off while playing | route changed to `MacBook Pro Speakers@44100`; playback continued normally, `failures=0` |
+| Bluetooth On | AirPods reconnected; route returned to `DabPods Pro@48000`; music continued, `failures=0` |
+| Pause, then remove / wear AirPods | paused at 12.877 s: removing AirPods switched route to built-in speakers while state remained `paused` and progress stayed exactly 12.877 s with no auto-resume; wearing them returned route to AirPods while still paused; explicit resume continued from 12.877 s |
+| Live volume change | `0.8 → 0.3` was immediately audibly quieter per listener; restoring `0.8` restored level; no failure |
+| Live rate change | `1.0 → 1.25` was audibly faster with natural pitch and no stutter/dropout per listener; restoring `1.0` returned to normal speed; no failure |
+| Discord voice room (HFP switch) | joining a Discord voice room switched AirPods output from 48 kHz to 24 kHz (Bluetooth input/output both reported 24 kHz); music remained audible while playing with clearly lower quality and no pops, `failures=0`. Leaving the room automatically restored AirPods 48 kHz output with clear audio and continued progress |
+
+The session ran for roughly 19 minutes of repeated playback and route/voice
+operations without failure events, but it was not a dedicated memory/CPU/battery
+soak and no Instruments capture was taken.
+
 ## What is validated
 
 - The public real-time `DabPlayer` path starts the `AVAudioEngine` source-node
@@ -145,6 +171,10 @@ milliseconds); route switching is recovery, not sample-continuous playback.
 - Stereo channel separation reaches the AirPods output path (left-only,
   right-only, dual, swapped probe frames verified at the mixer tap); system
   spatialization/personalization remains outside DabPlayer control.
+- An interactive real-file AirPods session confirmed ear-removal/wear route
+  switches, Bluetooth off/on, paused-state route changes without auto-resume,
+  live volume and rate changes, and Discord HFP 48 kHz ↔ 24 kHz switching all
+  preserve playback state/progress with no failure events.
 
 ## Not yet validated
 
@@ -159,12 +189,12 @@ milliseconds); route switching is recovery, not sample-continuous playback.
   and route notifications, iOS hardware real-time pacing, and iOS device
   render-callback behavior remain unvalidated.
 - **Other hardware routes and failures:** USB/headphone routes, AirPods
-  disconnect/reconnect or no-output-device failure after route-change restart
-  retries, multi-route behavior, and AirPlay 2 remain unvalidated. If the
-  engine cannot restart on any route after the bounded retry window, the
-  facade currently has no route-failure error path. Bluetooth call latency
-  varied between runs; no RF interference, codec, or battery/power
-  measurements were taken.
+  case-lid disconnection, no-output-device failure after route-change restart
+  retries, incoming call/FaceTime HFP transitions beyond Discord voice chat,
+  multi-route behavior, and AirPlay 2 remain unvalidated. If the engine cannot
+  restart on any route after the bounded retry window, the facade currently
+  has no route-failure error path. Bluetooth call latency varied between runs;
+  no RF interference, codec, or battery/power measurements were taken.
 - **Instruments allocation/retain audit:** the render callback remains
   lock-free and allocation-free by code inspection and the lock-free C ring is
   covered by ThreadSanitizer tests, but a dedicated Instruments Allocations /
