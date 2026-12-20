@@ -17,7 +17,9 @@ app.
 > metadata-less MP3 `assumeEncoderDelay` trimming policy with optional
 > `expectedDuration`, sequential ICY HTTP streaming with in-band metadata
 > events, parametric equalizer bands, host-provided `AVAudioUnit` effect
-> nodes, a mixed-output audio frame tap, and an iOS `AVAudioSession`
+> nodes, a mixed-output audio frame tap, an audio-clock-driven `PlayerClock`
+> timeline for display-link sampling (rendered and output-latency-compensated
+> audible time), and an iOS `AVAudioSession`
 > interruption/route-change coordinator. Known validation and fixture limits
 > are recorded in `docs/phase-1-notes.md`, `docs/phase-2-notes.md`,
 > `docs/phase-3-notes.md`, `docs/flac-support.md`, and the hardware validation
@@ -34,6 +36,8 @@ DabPlayer owns:
 - gapless playback, including encoder-delay and padding trimming
 - a linear playback queue with just-in-time next-track preloading
 - a main-actor playback facade with state, progress, and error events
+- a lock-free audio-clock timeline (`PlayerClock`) that hosts can sample at
+  display refresh rate for rendered or latency-compensated audible time
 
 DabPlayer deliberately does not own:
 
@@ -93,6 +97,28 @@ observation. The host keeps category/mode policy, route UI, Now Playing,
 catalog/queue policy, metadata presentation, and media-services reset. See
 [`docs/host-integration.md`](docs/host-integration.md) for the full integration
 sequence, event/time semantics, error handling, and ownership rules.
+
+### Timing at display refresh rate
+
+Existing `currentTime` and 125 ms `PlayerProgress` events stay on the local
+rendered PCM timeline. For smooth UI at 60/120 Hz, hosts can pull the
+lock-free clock instead of adding a library callback:
+
+```swift
+// On the main actor, for example from a CADisplayLink/CVDisplayLink wrapper:
+if let clock = player.clock() {
+    let now = CACurrentMediaTime() // monotonic seconds, same domain as mach_absolute_time
+    let rendered = clock.renderedTime(atHostTime: now)
+    let audible = clock.audibleTime(atHostTime: now) // subtracts outputLatency
+    // rendered/audible are clamped to 0...duration when duration > 0.
+}
+```
+
+`clock()` is an allocation-free read; the render callback updates only atomic
+anchors and adds no new timer or concurrency hop. `PlayerClock` exposes
+`outputLatency` (zero in manual rendering), `isAdvancing`, and `playbackRate`;
+paused/stopped/buffering/loading and underruns freeze the anchor. See
+[`docs/interface.md`](docs/interface.md) for the full state and timing rules.
 
 ## Documents
 

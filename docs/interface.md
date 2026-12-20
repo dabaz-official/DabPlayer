@@ -1,12 +1,13 @@
 # DabPlayer Interface Contract
 
-> **Status:** v1.1 public API contract (see
-> [`CHANGELOG.md`](../CHANGELOG.md)). The single-entry core, preloaded gapless
-> linear queue transitions, bounded byte-range MP3 seek (CBR/VBR,
-> matching-rate and resampled output), sequential ICY HTTP streaming with
-> metadata events, FLAC decoding/playback and bounded fixed-block seek,
+> **Status:** v1.1 public API contract plus the additive `PlayerClock`
+> timeline (see [`CHANGELOG.md`](../CHANGELOG.md)). The single-entry core,
+> preloaded gapless linear queue transitions, bounded byte-range MP3 seek
+> (CBR/VBR, matching-rate and resampled output), sequential ICY HTTP streaming
+> with metadata events, FLAC decoding/playback and bounded fixed-block seek,
 > built-in parametric equalizer, custom effect units, mixed-output audio tap,
-> and iOS interruption/route-change coordinator are implemented. Public Swift
+> the audio-clock-driven `PlayerClock` timeline, and iOS
+> interruption/route-change coordinator are implemented. Public Swift
 > spelling and defaults are covered by the versioning policy below; host setup
 > is illustrated in [`host-integration.md`](host-integration.md).
 
@@ -108,6 +109,11 @@ public final class DabPlayer {
     public func seek(to time: TimeInterval)
     public func skipToNext()
     public func skipToPrevious()
+
+    // Audio-clock timeline (lightweight pull API for host display links)
+    public func clock() -> PlayerClock?
+    public func renderedTime(atHostTime hostTime: TimeInterval) -> TimeInterval?
+    public func audibleTime(atHostTime hostTime: TimeInterval) -> TimeInterval?
 }
 ```
 
@@ -170,6 +176,10 @@ public protocol DabPlayerDelegate: AnyObject {
   not the physical output device's presentation clock. System/output-route
   latency (for example Bluetooth buffering) is not subtracted, so audible
   arrival can lag local state; events remain ordered on the main actor.
+  `PlayerClock` exposes the same rendered timeline for pull-based host
+  sampling and additionally reports output latency and a compensated
+  `audibleTime`; the 125 ms progress event and `currentTime` behavior are
+  unchanged.
 - `queueEnded` fires once when the queue finishes with `loopMode == .off`; state
   then becomes `.stopped`.
 - A recoverable stream failure stays in `.buffering` while retry policy runs.
@@ -197,6 +207,81 @@ public protocol DabPlayerDelegate: AnyObject {
   buffered audio, the facade shows `.buffering` until new frames arrive.
   Active non-seekable sequential entries do not preload the next queue entry
   or a `loopMode == .one` repeat, avoiding extra live HTTP connections.
+
+## Audio-clock timeline
+
+```swift
+public struct PlayerClock: Sendable, Equatable {
+    public let renderedTime: TimeInterval
+    public let referenceHostTime: TimeInterval
+    public let duration: TimeInterval
+    public let playbackRate: Double
+    public let outputLatency: TimeInterval
+    public let isAdvancing: Bool
+
+    public init(
+        renderedTime: TimeInterval,
+        referenceHostTime: TimeInterval,
+        duration: TimeInterval,
+        playbackRate: Double,
+        outputLatency: TimeInterval,
+        isAdvancing: Bool
+    )
+}
+
+extension PlayerClock {
+    public func renderedTime(atHostTime hostTime: TimeInterval) -> TimeInterval
+    public func audibleTime(atHostTime hostTime: TimeInterval) -> TimeInterval
+}
+
+extension DabPlayer {
+    public func clock() -> PlayerClock?
+    public func renderedTime(atHostTime hostTime: TimeInterval) -> TimeInterval?
+    public func audibleTime(atHostTime hostTime: TimeInterval) -> TimeInterval?
+}
+```
+
+- **Pull, not push:** `clock()` is a lightweight, allocation-free main-actor
+  read intended for a host display link (for example 60/120 Hz). DabPlayer
+  installs no new high-frequency callback and emits no clock events; existing
+  `currentTime` and 125 ms `PlayerProgress` updates are unchanged. It returns
+  `nil` only when the audio engine is unavailable.
+- **Anchors:** the `AVAudioSourceNode` render block publishes a lock-free
+  anchor on every buffer:
+  `renderedTime = seekBaseTime + framesRead / sampleRate`. The reference host
+  time uses `AudioTimeStamp.mHostTime` when
+  `kAudioTimeStampHostTimeValid` is set, otherwise `mach_absolute_time()`.
+  Both are converted to monotonic seconds with `mach_timebase_info`
+  (`ticks * numer / denom / 1e9`), the same domain as
+  `CACurrentMediaTime()`. The render path only writes atomic/seqlock fields;
+  it takes no locks, allocates nothing, and never hops to a task, queue, or
+  actor.
+- **Extrapolation:** `renderedTime(atHostTime:)` advances from the anchor by
+  `(hostTime - referenceHostTime) * playbackRate` while `isAdvancing`, then
+  clamps to `0...duration`. A `duration` of zero means unknown and applies no
+  upper clamp (the lower bound remains zero). A frozen clock returns its
+  anchor regardless of host time.
+- **Audible time:** `audibleTime(atHostTime: hostTime)` evaluates the rendered
+  timeline at `hostTime - outputLatency`, because sound heard now was rendered
+  one output latency earlier. Latency is wall-clock seconds, so at non-unit
+  rates the elapsed interval is scaled by `playbackRate`. `renderedTime` never
+  subtracts latency; `outputLatency` is included once, from a single source
+  (see below), so the two APIs do not double-count.
+- **State rules:** while playing without an underrun, `isAdvancing` is true and
+  `playbackRate` is the configured rate (normally 1.0, otherwise `rate`).
+  Paused, stopped, buffering, loading, and failed states freeze the anchor
+  with `isAdvancing == false` and `playbackRate == 0`. Seek, entry change, and
+  queue handoff reset the anchor to the new timeline position immediately.
+  Render underruns freeze at the last actually rendered position and are never
+  extrapolated. Unknown duration leaves the anchor unbounded above as above.
+- **Output latency:** in manual rendering mode `outputLatency` is always zero.
+  In realtime mode it prefers `AVAudioEngine.outputNode.presentationLatency`
+  and falls back only when that is unavailable/non-positive: on iOS to
+  `AVAudioSession.sharedInstance().outputLatency`; on macOS to the default
+  output device's CoreAudio `device latency + safety offset + stream latency`
+  divided by its nominal sample rate. It refreshes when the engine starts, on
+  `AVAudioEngineConfigurationChange`, on iOS route changes, and periodically
+  (throttled to roughly once per second while active).
 
 ## Queue and auto-advance
 
@@ -463,8 +548,8 @@ The integration sequence and a minimal Swift example are in
 
 - **Stable surface:** `DabPlayer`, `DabPlayerDelegate`, `AudioEntry`,
   `AudioSource`, `ResolveReason`, `LoopMode`, `PlayerState`, `PlayerEvent`,
-  `PlayerProgress`, `PlayerError`, `EqualizerBand`, `AudioFrameTap`,
-  `RetryPolicy`, `DabPlayerConfiguration`, and the iOS-only
+  `PlayerProgress`, `PlayerClock`, `PlayerError`, `EqualizerBand`,
+  `AudioFrameTap`, `RetryPolicy`, `DabPlayerConfiguration`, and the iOS-only
   `DabAudioSessionCoordinator`, including their public members. Internal
   targets, `Spike/`, tests, and validation notes are not public API.
 - **Version policy:** semantic versioning for SwiftPM source compatibility.
@@ -477,6 +562,10 @@ The integration sequence and a minimal Swift example are in
 - **v1.1 additive:** `DabPlayer.play(_:from:)` and
   `PlayerError.underlyingLocalizedDescription` keep the v1.0 surface and
   documented behavior intact.
+- **Additive clock API:** `PlayerClock` and the `DabPlayer.clock()` /
+  `renderedTime(atHostTime:)` / `audibleTime(atHostTime:)` methods add a
+  pull-based audio-clock surface without changing existing `currentTime`,
+  `PlayerProgress`, or timing semantics, so it is a minor additive change.
 - **v1.0 scope:** MP3 (MPEG Layer III), AAC/M4A, and native FLAC through
   AudioToolbox; local files and fixed-length HTTP Range remote sources;
   sequential ICY streams with metadata snapshots; preloaded gapless linear

@@ -541,6 +541,68 @@ final class MacRealtimeValidationTests: XCTestCase {
         )
     }
 
+    func testRealtimeClockTracksRenderedAndAudibleTimeline() async throws {
+        try requireMacRealtimeValidation()
+        let player = DabPlayer(
+            configuration: DabPlayerConfiguration(
+                startupBufferDuration: 0.02,
+                targetBufferDuration: 0.5,
+                outputSampleRate: nil,
+                retryPolicy: RetryPolicy(maxRetries: 0, initialDelay: 0, maxDelay: 0)
+            )
+        )
+        defer { player.stop(clearQueue: true) }
+        let recorder = EventRecorder()
+        player.delegate = recorder
+        let entryID = "rt-clock"
+        player.play(AudioEntry(
+            id: entryID,
+            source: .file(url: TestFixtures.url("markers_3s.flac"))
+        ))
+        let playing = await waitForStateOn(player, timeout: 3.0, expectedID: entryID)
+        XCTAssertTrue(playing.matched)
+        try await Task.sleep(nanoseconds: 350_000_000)
+
+        let now = realtimeNow()
+        let clock = try XCTUnwrap(player.clock())
+        XCTAssertTrue(clock.isAdvancing)
+        XCTAssertEqual(clock.playbackRate, 1.0, accuracy: 0.01)
+        XCTAssertEqual(clock.duration, 3.0, accuracy: 0.02)
+        XCTAssertGreaterThan(clock.outputLatency, 0)
+        XCTAssertEqual(clock.outputLatency, player.engine?.currentClockSnapshot().outputLatency ?? -1, accuracy: 1e-12)
+
+        let renderedNow = clock.renderedTime(atHostTime: now)
+        let audibleNow = clock.audibleTime(atHostTime: now)
+        XCTAssertEqual(
+            audibleNow,
+            clock.renderedTime(atHostTime: now - clock.outputLatency),
+            accuracy: 1e-12
+        )
+        XCTAssertLessThanOrEqual(audibleNow, renderedNow)
+        if renderedNow > clock.outputLatency + 0.05, renderedNow < clock.duration - 0.05 {
+            XCTAssertEqual(
+                renderedNow - audibleNow,
+                clock.outputLatency,
+                accuracy: 0.002
+            )
+        }
+        let ringTime = Double(player.engine?.framesRead ?? 0) / player.sampleRate
+        XCTAssertEqual(clock.renderedTime, ringTime, accuracy: 0.06)
+        player.pause()
+        let paused = try XCTUnwrap(player.clock())
+        XCTAssertFalse(paused.isAdvancing)
+        XCTAssertEqual(paused.playbackRate, 0)
+        try await Task.sleep(nanoseconds: 150_000_000)
+        let stillPaused = try XCTUnwrap(player.clock())
+        XCTAssertEqual(stillPaused.renderedTime, paused.renderedTime, accuracy: 1e-9)
+        XCTAssertEqual(recorder.failures.count, 0)
+        print(
+            "MAC_REALTIME clock renderedNow=\(renderedNow) audibleNow=\(audibleNow) "
+                + "outputLatencyMs=\(clock.outputLatency * 1000) ringTime=\(ringTime) "
+                + "pausedAt=\(paused.renderedTime)"
+        )
+    }
+
     func testRealtimeRemoteHTTPPlayback() async throws {
         try requireMacRealtimeValidation()
         let server = try LocalTestServer(rateBytesPerSecond: 32_000)

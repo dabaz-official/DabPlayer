@@ -57,6 +57,36 @@ public final class DabPlayer {
     /// and after stop/end.
     public private(set) var isSeekable: Bool = false
 
+    /// Lightweight, allocation-free snapshot of the audio-clock-driven
+    /// timeline. Safe to sample from a display link on the main actor; no
+    /// high-frequency callback is installed. Returns nil only when the audio
+    /// engine is unavailable.
+    public func clock() -> PlayerClock? {
+        guard let engine else { return nil }
+        let snapshot = engine.currentClockSnapshot()
+        return PlayerClock(
+            renderedTime: snapshot.renderedTime,
+            referenceHostTime: snapshot.referenceHostTime,
+            duration: snapshot.duration,
+            playbackRate: snapshot.playbackRate,
+            outputLatency: snapshot.outputLatency,
+            isAdvancing: snapshot.isAdvancing
+        )
+    }
+
+    /// Rendered timeline position at any monotonic host time in seconds, or
+    /// nil when the audio engine is unavailable.
+    public func renderedTime(atHostTime hostTime: TimeInterval) -> TimeInterval? {
+        clock()?.renderedTime(atHostTime: hostTime)
+    }
+
+    /// Audible timeline position at any monotonic host time in seconds,
+    /// compensating for output-device latency, or nil when the audio engine is
+    /// unavailable.
+    public func audibleTime(atHostTime hostTime: TimeInterval) -> TimeInterval? {
+        clock()?.audibleTime(atHostTime: hostTime)
+    }
+
     private var volumeStorage: Float = 1.0
     private var rateStorage: Float = 1.0
 
@@ -318,8 +348,7 @@ public final class DabPlayer {
         if let token = currentToken {
             managed[token]?.pendingPaused = false
         }
-        state = .playing(entryID: entryID)
-        emit(.stateChanged(state))
+        setState(.playing(entryID: entryID))
         ensureProgressTimer()
         startPreloadIfNeeded()
     }
@@ -351,6 +380,7 @@ public final class DabPlayer {
         duration = 0
         bufferedTime = nil
         isSeekable = false
+        syncClock(renderedTime: 0, duration: 0, isAdvancing: false)
         if clearQueue {
             queueEntries.removeAll()
             queueIndex = 0
@@ -591,6 +621,8 @@ public final class DabPlayer {
         guard let ring = PCMRingBuffer(capacityFrames: ringCapacity()) else {
             return
         }
+        ring.timelineBaseTime = 0
+        ring.timelineDuration = 0
         let token = allocateToken()
         let capacity = ring.capacityFrames
         let threshold = startupThreshold(capacity: capacity)
@@ -639,6 +671,7 @@ public final class DabPlayer {
         cachedSource: AudioSource? = nil,
         cachedByteSource: (any ByteSource)? = nil
     ) {
+        let timelineDuration = isSeek ? duration : 0
         let canRetargetRing = isSeek && (engine?.hasActiveSourceNode == true)
         if canRetargetRing {
             retireManagedRingsKeepingEngine()
@@ -681,6 +714,8 @@ public final class DabPlayer {
             )
             return
         }
+        ring.timelineBaseTime = baseTime
+        ring.timelineDuration = timelineDuration
         do {
             if canRetargetRing {
                 engine.retargetCurrentRing(ring)
@@ -743,6 +778,7 @@ public final class DabPlayer {
         let newState: PlayerState = isSeek
             ? .buffering(entryID: entry.id)
             : .loading(entryID: entry.id)
+        syncClock(renderedTime: baseTime, duration: timelineDuration, isAdvancing: false)
         setState(newState)
         ensureProgressTimer()
     }
@@ -775,12 +811,15 @@ public final class DabPlayer {
                     }
                 }
             }
+            state.ring.timelineBaseTime = state.seekBaseTime
+            state.ring.timelineDuration = state.duration
             managed[eventToken] = state
             if eventToken == currentToken {
                 duration = state.duration
                 isSeekable = state.isSeekable
                 lastCurrentOpenUsedFastSeek = fastSeekUsed
                 updatePlaybackPosition()
+                syncClock(renderedTime: currentTime, duration: duration, isAdvancing: false)
             }
         case .startupReady:
             handleStartupReady(eventToken: eventToken)
@@ -798,6 +837,7 @@ public final class DabPlayer {
                 return
             }
             if case .buffering(let entryID) = self.state {
+                updatePlaybackPosition()
                 setState(.playing(entryID: entryID))
             }
         case .failed(let error):
@@ -872,8 +912,7 @@ public final class DabPlayer {
             let entryID = managedState.entry.id
             if managedState.pendingPaused {
                 managed[eventToken]?.pendingPaused = false
-                self.state = .paused(entryID: entryID)
-                emit(.stateChanged(self.state))
+                self.setState(.paused(entryID: entryID))
                 flushPendingMetadata(for: eventToken)
                 if managed[eventToken]?.seekSettlePending == true {
                     managed[eventToken]?.seekSettlePending = false
@@ -909,7 +948,9 @@ public final class DabPlayer {
             }
             let previous = self.state
             let playingState = PlayerState.playing(entryID: entryID)
+            updatePlaybackPosition()
             self.state = playingState
+            syncClock(renderedTime: currentTime, duration: duration, isAdvancing: true)
             if shouldEmitEntry {
                 emit(.currentEntryChanged(entryID: entryID))
             }
@@ -1036,6 +1077,13 @@ public final class DabPlayer {
         }
         state = newPlayerState
         updatePlaybackPosition()
+        let isAdvancing: Bool
+        if case .playing = newPlayerState {
+            isAdvancing = true
+        } else {
+            isAdvancing = false
+        }
+        syncClock(renderedTime: currentTime, duration: duration, isAdvancing: isAdvancing)
         emit(.currentEntryChanged(entryID: promoted.entry.id))
         if previousState != newPlayerState {
             emit(.stateChanged(newPlayerState))
@@ -1109,6 +1157,7 @@ public final class DabPlayer {
         duration = 0
         bufferedTime = nil
         isSeekable = false
+        syncClock(renderedTime: 0, duration: 0, isAdvancing: false)
         emit(.queueEnded)
         state = .stopped
         emit(.stateChanged(.stopped))
@@ -1153,6 +1202,7 @@ public final class DabPlayer {
             emit(.currentEntryChanged(entryID: nil))
         }
         state = .failed(entryID: failedID, error: error)
+        syncClock(renderedTime: currentTime, duration: duration, isAdvancing: false)
         emit(.stateChanged(state))
     }
 
@@ -1176,6 +1226,7 @@ public final class DabPlayer {
 
     private func progressTick() {
         guard let engine, currentToken != nil else { return }
+        engine.refreshOutputLatency()
         reconcileAudibleEntrySwitch()
         if promoteCurrentIfExhaustedAndNextReady() {
             reconcileAudibleEntrySwitch()
@@ -1255,7 +1306,32 @@ public final class DabPlayer {
     private func setState(_ newState: PlayerState) {
         guard state != newState else { return }
         state = newState
+        syncClock()
         emit(.stateChanged(newState))
+    }
+
+    private func syncClock(
+        renderedTime: TimeInterval? = nil,
+        duration: TimeInterval? = nil,
+        isAdvancing: Bool? = nil
+    ) {
+        guard let engine else { return }
+        let advancing: Bool
+        if let isAdvancing {
+            advancing = isAdvancing
+        } else if case .playing = state {
+            advancing = true
+        } else {
+            advancing = false
+        }
+        let time = renderedTime ?? currentTime
+        let resolvedDuration = duration ?? self.duration
+        engine.publishClockTransition(
+            renderedTime: time,
+            duration: resolvedDuration,
+            isAdvancing: advancing,
+            playbackRate: advancing ? Double(rateStorage) : 0
+        )
     }
 
     private func emit(_ event: PlayerEvent) {

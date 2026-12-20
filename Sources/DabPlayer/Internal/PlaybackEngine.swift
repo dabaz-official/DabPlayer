@@ -1,5 +1,9 @@
 import AVFoundation
+import CDabPlayerRing
 import Foundation
+#if os(macOS)
+import CoreAudio
+#endif
 
 enum PlaybackEngineMode: Sendable {
     case realtime
@@ -10,6 +14,7 @@ enum PlaybackEngineError: Error, CustomStringConvertible, Sendable {
     case formatCreationFailed
     case bufferCreationFailed
     case routerCreationFailed
+    case clockCreationFailed
     case engineStartFailed(String)
     case manualRenderingFailed(String)
 
@@ -18,10 +23,20 @@ enum PlaybackEngineError: Error, CustomStringConvertible, Sendable {
         case .formatCreationFailed: return "failed to create stereo output format"
         case .bufferCreationFailed: return "failed to allocate audio buffer"
         case .routerCreationFailed: return "failed to allocate ring router"
+        case .clockCreationFailed: return "failed to allocate playback clock"
         case .engineStartFailed(let reason): return "AVAudioEngine failed to start: \(reason)"
         case .manualRenderingFailed(let reason): return "manual rendering failed: \(reason)"
         }
     }
+}
+
+struct PlaybackEngineClockSnapshot: Sendable {
+    let renderedTime: TimeInterval
+    let referenceHostTime: TimeInterval
+    let duration: TimeInterval
+    let playbackRate: Double
+    let isAdvancing: Bool
+    let outputLatency: TimeInterval
 }
 
 struct StereoSamples: Sendable {
@@ -58,8 +73,14 @@ final class PlaybackEngine: @unchecked Sendable {
     private var rateStorage: Float = 1.0
     private var volumeStorage: Float = 1.0
     private var configurationObserver: NSObjectProtocol?
+    #if os(iOS)
+    private var routeChangeObserver: NSObjectProtocol?
+    #endif
     private var shouldBeRunning = false
     private var routeRestartGeneration: UInt64 = 0
+    private let hostTimeScale: Double
+    private let clockHandle: OpaquePointer
+    private var lastOutputLatencyRefreshHostTime: TimeInterval = 0
 
     /// Called off the render path when an intended engine restart fails.
     var onOutputFailure: (@Sendable (String) -> Void)?
@@ -88,9 +109,28 @@ final class PlaybackEngine: @unchecked Sendable {
         guard let router = PCMRingRouter() else {
             throw PlaybackEngineError.routerCreationFailed
         }
+        guard let clock = DRPlayerClockCreate() else {
+            throw PlaybackEngineError.clockCreationFailed
+        }
+        var timebase = mach_timebase_info_data_t()
+        mach_timebase_info(&timebase)
+        let scale = Double(timebase.numer) / Double(timebase.denom) / 1_000_000_000.0
+        self.hostTimeScale = scale > 0 ? scale : 1.0 / 1_000_000_000.0
+        self.clockHandle = clock
         self.format = format
         self.sampleRate = resolvedSampleRate
         self.router = router
+        DRPlayerClockSetPlaybackRate(clock, 1.0)
+        DRPlayerClockSetAdvancingAllowed(clock, 0)
+        let initialLatency = self.computeOutputLatency()
+        DRPlayerClockSetOutputLatency(clock, initialLatency)
+        self.publishClockControl(
+            renderedTime: 0,
+            hostTime: self.currentHostTime(),
+            duration: 0,
+            playbackRate: 0,
+            isAdvancing: false
+        )
         configurationObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: engine,
@@ -100,13 +140,30 @@ final class PlaybackEngine: @unchecked Sendable {
                 self?.handleConfigurationChange()
             }
         }
+        #if os(iOS)
+        routeChangeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: nil
+        ) { [weak self] _ in
+            DispatchQueue.main.async { [weak self] in
+                self?.refreshOutputLatency(force: true)
+            }
+        }
+        #endif
     }
 
     deinit {
         if let configurationObserver {
             NotificationCenter.default.removeObserver(configurationObserver)
         }
+        #if os(iOS)
+        if let routeChangeObserver {
+            NotificationCenter.default.removeObserver(routeChangeObserver)
+        }
+        #endif
         engine.stop()
+        DRPlayerClockDestroy(clockHandle)
     }
 
     func activate(ring: PCMRingBuffer) throws {
@@ -124,28 +181,66 @@ final class PlaybackEngine: @unchecked Sendable {
         let activeRouter = router
         activeRouter.setNext(nil)
         activeRouter.setCurrent(ring)
+        resetClockTimeline(
+            renderedTime: ring.timelineBaseTime,
+            duration: ring.timelineDuration
+        )
 
-        let node = AVAudioSourceNode(format: format) { _, _, frameCount, audioBufferList -> OSStatus in
+        let clock = clockHandle
+        let tickScale = hostTimeScale
+        let renderedSampleRate = sampleRate
+        let node = AVAudioSourceNode(format: format) { _, timestamp, frameCount, audioBufferList -> OSStatus in
+            let generation = DRPlayerClockControlGeneration(clock)
             let requested = Int(frameCount)
+            var didUnderrun = false
             let buffers = UnsafeMutableAudioBufferListPointer(audioBufferList)
-            guard buffers.count >= 2,
-                  let leftData = buffers[0].mData,
-                  let rightData = buffers[1].mData
-            else {
-                activeRouter.setLastRenderUnderrun(true)
-                return noErr
-            }
-            let left = leftData.assumingMemoryBound(to: Float.self)
-            let right = rightData.assumingMemoryBound(to: Float.self)
-            let read = activeRouter.read(left: left, right: right, frameCount: requested)
-            if read < requested {
-                let missing = (requested - read) * MemoryLayout<Float>.size
-                memset(left + read, 0, missing)
-                memset(right + read, 0, missing)
+            if buffers.count < 2
+                || buffers[0].mData == nil
+                || buffers[1].mData == nil {
+                didUnderrun = true
                 activeRouter.setLastRenderUnderrun(true)
             } else {
-                activeRouter.setLastRenderUnderrun(false)
+                let leftData = buffers[0].mData!
+                let rightData = buffers[1].mData!
+                let left = leftData.assumingMemoryBound(to: Float.self)
+                let right = rightData.assumingMemoryBound(to: Float.self)
+                let read = activeRouter.read(left: left, right: right, frameCount: requested)
+                if read < requested {
+                    let missing = (requested - read) * MemoryLayout<Float>.size
+                    memset(left + read, 0, missing)
+                    memset(right + read, 0, missing)
+                    activeRouter.setLastRenderUnderrun(true)
+                    didUnderrun = true
+                } else {
+                    activeRouter.setLastRenderUnderrun(false)
+                }
             }
+
+            let framesRead = activeRouter.framesRead
+            let renderedTime = max(
+                0,
+                activeRouter.currentTimelineBaseTime
+                    + Double(framesRead) / renderedSampleRate
+            )
+            let hostTime: TimeInterval
+            if timestamp.pointee.mFlags.contains(.hostTimeValid),
+               timestamp.pointee.mHostTime != 0 {
+                hostTime = Double(timestamp.pointee.mHostTime) * tickScale
+            } else {
+                hostTime = Double(mach_absolute_time()) * tickScale
+            }
+            let allowed = DRPlayerClockAdvancingAllowed(clock) != 0
+            let preferredRate = DRPlayerClockPlaybackRate(clock)
+            let isAdvancing = allowed && !didUnderrun
+            DRPlayerClockPublishRenderAnchor(
+                clock,
+                generation,
+                renderedTime,
+                hostTime,
+                max(0, activeRouter.currentTimelineDuration),
+                isAdvancing ? preferredRate : 0,
+                isAdvancing ? 1 : 0
+            )
             return noErr
         }
 
@@ -278,6 +373,10 @@ final class PlaybackEngine: @unchecked Sendable {
     func retargetCurrentRing(_ ring: PCMRingBuffer) {
         router.setNext(nil)
         router.setCurrent(ring)
+        resetClockTimeline(
+            renderedTime: ring.timelineBaseTime,
+            duration: ring.timelineDuration
+        )
     }
 
     func startIfNeeded() throws {
@@ -306,6 +405,7 @@ final class PlaybackEngine: @unchecked Sendable {
             )
         }
         try engine.start()
+        refreshOutputLatency(force: true)
     }
 
     private func reportOutputFailure(_ description: String) {
@@ -340,6 +440,7 @@ final class PlaybackEngine: @unchecked Sendable {
     /// route; output-node rate conversion handles a hardware rate change while
     /// the source graph keeps its configured PCM format.
     private func handleConfigurationChange() {
+        refreshOutputLatency(force: true)
         guard shouldBeRunning, sourceNode != nil, !engine.isRunning else { return }
         routeRestartGeneration &+= 1
         attemptRouteRestart(generation: routeRestartGeneration, attempt: 0)
@@ -383,6 +484,7 @@ final class PlaybackEngine: @unchecked Sendable {
         guard clamped != rateStorage else { return }
         let previous = rateStorage
         rateStorage = clamped
+        updateClockPlaybackRate(Double(clamped))
         if sourceNode != nil, previous != 1.0, clamped != 1.0, timePitchConnected {
             // Non-structural rate change: update the time-pitch unit in place.
             timePitch.rate = clamped
@@ -576,4 +678,286 @@ final class PlaybackEngine: @unchecked Sendable {
             }
         }
     }
+
+    // MARK: - Playback clock
+
+    func currentHostTime() -> TimeInterval {
+        Double(mach_absolute_time()) * hostTimeScale
+    }
+
+    func currentClockSnapshot() -> PlaybackEngineClockSnapshot {
+        var snapshot = DRPlayerClockSnapshot()
+        DRPlayerClockRead(clockHandle, &snapshot)
+        return PlaybackEngineClockSnapshot(
+            renderedTime: snapshot.renderedTime,
+            referenceHostTime: snapshot.referenceHostTime,
+            duration: snapshot.duration,
+            playbackRate: snapshot.playbackRate,
+            isAdvancing: snapshot.isAdvancing != 0,
+            outputLatency: max(0, DRPlayerClockOutputLatency(clockHandle))
+        )
+    }
+
+    /// Resets the clock to an explicit timeline position with a frozen anchor.
+    /// Used on ring activation, seek, stop, and entry transitions.
+    func resetClockTimeline(renderedTime: TimeInterval, duration: TimeInterval) {
+        DRPlayerClockSetAdvancingAllowed(clockHandle, 0)
+        let sanitizedTime = renderedTime.isFinite ? max(0, renderedTime) : 0
+        let sanitizedDuration = duration.isFinite ? max(0, duration) : 0
+        publishClockControl(
+            renderedTime: sanitizedTime,
+            hostTime: currentHostTime(),
+            duration: sanitizedDuration,
+            playbackRate: 0,
+            isAdvancing: false
+        )
+    }
+
+    /// Publishes a transport/state transition. When `renderedTime` is omitted,
+    /// the current effective position is extrapolated to the current host time.
+    func publishClockTransition(
+        renderedTime: TimeInterval? = nil,
+        duration: TimeInterval? = nil,
+        isAdvancing: Bool,
+        playbackRate: Double
+    ) {
+        let now = currentHostTime()
+        let current = currentClockSnapshot()
+        let targetDuration = duration.map { $0.isFinite ? max(0, $0) : 0 } ?? current.duration
+        let position: TimeInterval
+        if let renderedTime {
+            position = renderedTime
+        } else {
+            position = extrapolatedRenderedTime(
+                from: current,
+                atHostTime: now,
+                duration: targetDuration
+            )
+        }
+        let sanitizedRate = playbackRate.isFinite ? max(0, playbackRate) : 0
+        if isAdvancing {
+            DRPlayerClockSetPlaybackRate(clockHandle, sanitizedRate)
+            DRPlayerClockSetAdvancingAllowed(clockHandle, 1)
+        } else {
+            DRPlayerClockSetAdvancingAllowed(clockHandle, 0)
+        }
+        publishClockControl(
+            renderedTime: clockClamped(position, duration: targetDuration),
+            hostTime: now,
+            duration: targetDuration,
+            playbackRate: isAdvancing ? sanitizedRate : 0,
+            isAdvancing: isAdvancing
+        )
+    }
+
+    private func updateClockPlaybackRate(_ rate: Double) {
+        let sanitizedRate = rate.isFinite ? max(0, rate) : 0
+        guard DRPlayerClockAdvancingAllowed(clockHandle) != 0 else {
+            DRPlayerClockSetPlaybackRate(clockHandle, sanitizedRate)
+            return
+        }
+        let now = currentHostTime()
+        let current = currentClockSnapshot()
+        let position: TimeInterval
+        if isManualRendering {
+            position = clockClamped(current.renderedTime, duration: current.duration)
+        } else {
+            position = extrapolatedRenderedTime(
+                from: current,
+                atHostTime: now,
+                duration: current.duration
+            )
+        }
+        DRPlayerClockSetPlaybackRate(clockHandle, sanitizedRate)
+        publishClockControl(
+            renderedTime: position,
+            hostTime: now,
+            duration: current.duration,
+            playbackRate: sanitizedRate,
+            isAdvancing: true
+        )
+    }
+
+    private func publishClockControl(
+        renderedTime: TimeInterval,
+        hostTime: TimeInterval,
+        duration: TimeInterval,
+        playbackRate: Double,
+        isAdvancing: Bool
+    ) {
+        DRPlayerClockPublishControl(
+            clockHandle,
+            renderedTime,
+            hostTime,
+            duration,
+            playbackRate,
+            isAdvancing ? 1 : 0
+        )
+    }
+
+    private func extrapolatedRenderedTime(
+        from snapshot: PlaybackEngineClockSnapshot,
+        atHostTime hostTime: TimeInterval,
+        duration: TimeInterval
+    ) -> TimeInterval {
+        let rate = snapshot.isAdvancing ? snapshot.playbackRate : 0
+        let value = snapshot.renderedTime + (hostTime - snapshot.referenceHostTime) * rate
+        return clockClamped(value, duration: duration)
+    }
+
+    private func clockClamped(_ value: TimeInterval, duration: TimeInterval) -> TimeInterval {
+        guard value.isFinite else { return 0 }
+        let lower = max(0, value)
+        if duration > 0 {
+            return min(lower, duration)
+        }
+        return lower
+    }
+
+    func refreshOutputLatency(force: Bool = false) {
+        let now = currentHostTime()
+        if !force, now - lastOutputLatencyRefreshHostTime < 1.0 {
+            return
+        }
+        lastOutputLatencyRefreshHostTime = now
+        let latency = computeOutputLatency()
+        DRPlayerClockSetOutputLatency(clockHandle, latency)
+    }
+
+    private func computeOutputLatency() -> TimeInterval {
+        if isManualRendering {
+            return 0
+        }
+        let presentation = engine.outputNode.presentationLatency
+        if presentation.isFinite, presentation > 0 {
+            return presentation
+        }
+        #if os(iOS)
+        let session = AVAudioSession.sharedInstance().outputLatency
+        if session.isFinite, session > 0 {
+            return session
+        }
+        return 0
+        #elseif os(macOS)
+        return Self.macOSDefaultOutputLatency()
+        #else
+        return 0
+        #endif
+    }
+
+    #if os(macOS)
+    private static func audioPropertyUInt32(
+        _ objectID: AudioObjectID,
+        _ selector: AudioObjectPropertySelector,
+        _ scope: AudioObjectPropertyScope
+    ) -> UInt32? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: selector,
+            mScope: scope,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var value: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        let status = AudioObjectGetPropertyData(
+            objectID,
+            &address,
+            0,
+            nil,
+            &size,
+            &value
+        )
+        return status == noErr ? value : nil
+    }
+
+    private static func macOSDefaultOutputLatency() -> TimeInterval {
+        var deviceAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var deviceID = AudioDeviceID(kAudioObjectUnknown)
+        var deviceSize = UInt32(MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &deviceAddress,
+            0,
+            nil,
+            &deviceSize,
+            &deviceID
+        ) == noErr, deviceID != kAudioObjectUnknown else {
+            return 0
+        }
+
+        var rateAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var nominalRate: Float64 = 0
+        var rateSize = UInt32(MemoryLayout<Float64>.size)
+        guard AudioObjectGetPropertyData(
+            deviceID,
+            &rateAddress,
+            0,
+            nil,
+            &rateSize,
+            &nominalRate
+        ) == noErr, nominalRate > 0 else {
+            return 0
+        }
+
+        let deviceLatency = audioPropertyUInt32(
+            deviceID,
+            kAudioDevicePropertyLatency,
+            kAudioObjectPropertyScopeOutput
+        ) ?? 0
+        let safetyOffset = audioPropertyUInt32(
+            deviceID,
+            kAudioDevicePropertySafetyOffset,
+            kAudioObjectPropertyScopeOutput
+        ) ?? 0
+        let streamLatency = maxOutputStreamLatency(deviceID)
+        let totalFrames = Double(deviceLatency) + Double(safetyOffset) + Double(streamLatency)
+        let seconds = totalFrames / Double(nominalRate)
+        return seconds.isFinite && seconds > 0 ? seconds : 0
+    }
+
+    private static func maxOutputStreamLatency(_ deviceID: AudioDeviceID) -> UInt32 {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreams,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(deviceID, &address, 0, nil, &size) == noErr,
+              size > 0 else {
+            return 0
+        }
+        let count = Int(size) / MemoryLayout<AudioStreamID>.size
+        guard count > 0 else { return 0 }
+        var streams = [AudioStreamID](repeating: 0, count: count)
+        let status = streams.withUnsafeMutableBytes { raw -> OSStatus in
+            AudioObjectGetPropertyData(
+                deviceID,
+                &address,
+                0,
+                nil,
+                &size,
+                raw.baseAddress!
+            )
+        }
+        guard status == noErr else { return 0 }
+        var maximum: UInt32 = 0
+        for stream in streams {
+            if let latency = audioPropertyUInt32(
+                stream,
+                kAudioStreamPropertyLatency,
+                kAudioObjectPropertyScopeGlobal
+            ) {
+                maximum = max(maximum, latency)
+            }
+        }
+        return maximum
+    }
+    #endif
 }

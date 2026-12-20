@@ -56,6 +56,15 @@ int DRPCMRingBufferLastRenderUnderrun(const DRPCMRingBuffer *ring);
 void DRPCMRingBufferMarkSourceEnded(DRPCMRingBuffer *ring);
 int DRPCMRingBufferSourceEnded(const DRPCMRingBuffer *ring);
 
+/// Timeline metadata for the ring's playback position. `baseTime` is the
+/// media time of the ring's first frame (nonzero after a seek); `duration` is
+/// the active entry duration in seconds (zero when unknown). Writes are
+/// atomic so the render callback can read them without locking.
+void DRPCMRingBufferSetTimelineBaseTime(DRPCMRingBuffer *ring, double baseTime);
+void DRPCMRingBufferSetTimelineDuration(DRPCMRingBuffer *ring, double duration);
+double DRPCMRingBufferTimelineBaseTime(const DRPCMRingBuffer *ring);
+double DRPCMRingBufferTimelineDuration(const DRPCMRingBuffer *ring);
+
 /// Router connecting a current playback ring to an optional preloaded next
 /// ring. The render callback reads from current and switches to next
 /// atomically when current is ended and drained, filling the same callback
@@ -85,6 +94,68 @@ uint64_t DRRingRouterCurrentFramesRead(const DRRingRouter *router);
 uint64_t DRRingRouterCurrentFramesWritten(const DRRingRouter *router);
 void DRRingRouterSetLastRenderUnderrun(DRRingRouter *router, int didUnderrun);
 int DRRingRouterLastRenderUnderrun(const DRRingRouter *router);
+
+/// Lock-free playback clock shared between the real-time render callback and
+/// the main thread.
+///
+/// The clock keeps two single-writer snapshots:
+/// - the control snapshot, written on the owner/main thread on transport or
+///   timeline changes (seek, entry switch, pause, rate, duration);
+/// - the render anchor, written only by the render callback on every buffer
+///   and tagged with the control generation it observed.
+///
+/// Reads return the render anchor when it belongs to the latest control
+/// generation, otherwise the control snapshot. Both snapshots use a seqlock
+/// with a single writer; the render callback never blocks, allocates, or
+/// spins on a writer lock.
+typedef struct DRPlayerClock DRPlayerClock;
+
+typedef struct {
+    double renderedTime;
+    double referenceHostTime;
+    double duration;
+    double playbackRate;
+    uint32_t isAdvancing;
+    uint64_t generation;
+} DRPlayerClockSnapshot;
+
+DRPlayerClock *DRPlayerClockCreate(void);
+void DRPlayerClockDestroy(DRPlayerClock *clock);
+
+/// Publishes the main-thread control snapshot and advances the control
+/// generation. Must be called from a single owner thread.
+void DRPlayerClockPublishControl(
+    DRPlayerClock *clock,
+    double renderedTime,
+    double referenceHostTime,
+    double duration,
+    double playbackRate,
+    int isAdvancing
+);
+
+/// Publishes a render-callback anchor for `generation`. Must be called from
+/// the single audio render thread and performs no allocation or locking.
+void DRPlayerClockPublishRenderAnchor(
+    DRPlayerClock *clock,
+    uint64_t generation,
+    double renderedTime,
+    double referenceHostTime,
+    double duration,
+    double playbackRate,
+    int isAdvancing
+);
+
+uint64_t DRPlayerClockControlGeneration(const DRPlayerClock *clock);
+
+/// Reads the effective snapshot. Allocation-free and lock-free.
+void DRPlayerClockRead(DRPlayerClock *clock, DRPlayerClockSnapshot *snapshot);
+
+void DRPlayerClockSetPlaybackRate(DRPlayerClock *clock, double rate);
+double DRPlayerClockPlaybackRate(const DRPlayerClock *clock);
+void DRPlayerClockSetAdvancingAllowed(DRPlayerClock *clock, int allowed);
+int DRPlayerClockAdvancingAllowed(const DRPlayerClock *clock);
+void DRPlayerClockSetOutputLatency(DRPlayerClock *clock, double latency);
+double DRPlayerClockOutputLatency(const DRPlayerClock *clock);
 
 #ifdef __cplusplus
 }

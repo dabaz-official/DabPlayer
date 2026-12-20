@@ -116,7 +116,15 @@ final class PlaybackController: DabPlayerDelegate {
   are ordered on the main actor; `currentEntryChanged` fires at the audible
   entry boundary in the local render stream, while final progress and
   `queueEnded` fire at completion/stop/seek settle as documented in
-  [`interface.md`](interface.md).
+  [`interface.md`](interface.md). For display-rate UI, sample `player.clock()`
+  instead of adding callbacks: `PlayerClock` exposes `renderedTime`, a
+  monotonic reference host time (`mach_absolute_time` seconds),
+  `duration`, `playbackRate`, `isAdvancing`, and `outputLatency`.
+  `renderedTime(atHostTime:)` extrapolates (clamped to `0...duration` when
+  known) and `audibleTime(atHostTime:)` subtracts `outputLatency` once.
+  Paused/stopped/buffering/loading and underrun anchors are frozen; manual
+  rendering mode reports `outputLatency == 0`. See
+  [`interface.md`](interface.md#audio-clock-timeline) for exact rules.
 - Recoverable resolver/network/decode failures are handled internally by
   `RetryPolicy` while state stays `.buffering` where applicable. Terminal
   failures emit `.failed(entryID:error:)` and require a new transport command

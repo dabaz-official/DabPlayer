@@ -57,6 +57,16 @@ final class PCMRingBuffer: @unchecked Sendable {
         DRPCMRingBufferSourceEnded(handle) != 0
     }
 
+    var timelineBaseTime: Double {
+        get { DRPCMRingBufferTimelineBaseTime(handle) }
+        set { DRPCMRingBufferSetTimelineBaseTime(handle, newValue) }
+    }
+
+    var timelineDuration: Double {
+        get { DRPCMRingBufferTimelineDuration(handle) }
+        set { DRPCMRingBufferSetTimelineDuration(handle, newValue) }
+    }
+
     @discardableResult
     func write(left: UnsafePointer<Float>, right: UnsafePointer<Float>, frameCount: Int) -> Int {
         Int(DRPCMRingBufferWriteStereo(handle, left, right, frameCount))
@@ -107,6 +117,16 @@ final class PCMRingRouter: @unchecked Sendable {
 
     var framesWritten: UInt64 {
         DRRingRouterCurrentFramesWritten(handle)
+    }
+
+    var currentTimelineBaseTime: Double {
+        guard let current = DRRingRouterGetCurrent(handle) else { return 0 }
+        return DRPCMRingBufferTimelineBaseTime(current)
+    }
+
+    var currentTimelineDuration: Double {
+        guard let current = DRRingRouterGetCurrent(handle) else { return 0 }
+        return DRPCMRingBufferTimelineDuration(current)
     }
 
     var lastRenderUnderrun: Bool {

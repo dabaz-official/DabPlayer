@@ -177,6 +177,87 @@ public struct PlayerProgress: Sendable, Equatable {
     }
 }
 
+/// Snapshot of the audio-clock-driven playback timeline.
+///
+/// Hosts can sample `clock()` from a display link (without creating a high
+/// frequency library callback) and extrapolate the position to any monotonic
+/// host time. Render-timeline anchors are published by the audio render
+/// callback without locks or allocations.
+public struct PlayerClock: Sendable, Equatable {
+    /// Most recently observed rendered timeline position in seconds.
+    public let renderedTime: TimeInterval
+    /// Monotonic host time (seconds) corresponding to `renderedTime`.
+    /// Uses the same domain as `CACurrentMediaTime()` and
+    /// `mach_absolute_time()` converted with `mach_timebase_info`.
+    public let referenceHostTime: TimeInterval
+    /// Active entry duration in seconds; zero when unknown.
+    public let duration: TimeInterval
+    /// Playback timeline rate while advancing (normally the configured
+    /// `rate`), or zero while paused, stopped, buffering, loading, or in an
+    /// output underrun.
+    public let playbackRate: Double
+    /// Output device latency in seconds from rendering to audible output.
+    /// Always zero in manual rendering mode.
+    public let outputLatency: TimeInterval
+    /// Whether the rendered timeline is currently advancing.
+    public let isAdvancing: Bool
+
+    /// Creates a clock snapshot. `renderedTime` and `audibleTime` clamp the
+    /// result to `0...duration` when `duration > 0`; a zero duration means
+    /// unknown and applies no upper bound.
+    public init(
+        renderedTime: TimeInterval,
+        referenceHostTime: TimeInterval,
+        duration: TimeInterval,
+        playbackRate: Double,
+        outputLatency: TimeInterval,
+        isAdvancing: Bool
+    ) {
+        self.renderedTime = renderedTime
+        self.referenceHostTime = referenceHostTime
+        self.duration = duration
+        self.playbackRate = playbackRate
+        self.outputLatency = outputLatency
+        self.isAdvancing = isAdvancing
+    }
+}
+
+extension PlayerClock {
+    /// Rendered timeline position at any monotonic host time in seconds. The
+    /// position is clamped to `0...duration` when the duration is known; an
+    /// unknown duration (`duration == 0`) has no upper clamp. A frozen clock
+    /// (`isAdvancing == false` or `playbackRate == 0`) returns its anchor
+    /// regardless of `hostTime`.
+    public func renderedTime(atHostTime hostTime: TimeInterval) -> TimeInterval {
+        let rate = isAdvancing && playbackRate.isFinite ? playbackRate : 0
+        guard hostTime.isFinite, rate != 0 else {
+            return Self.clamp(renderedTime, duration: duration)
+        }
+        let delta = hostTime - referenceHostTime
+        let value = renderedTime + delta * rate
+        return Self.clamp(value, duration: duration)
+    }
+
+    /// Audible timeline position at any monotonic host time in seconds,
+    /// compensating for output-device latency. The sound heard at `hostTime`
+    /// was rendered `outputLatency` seconds earlier, so this evaluates the
+    /// rendered timeline at `hostTime - outputLatency` (with the timeline
+    /// rate applied to that interval).
+    public func audibleTime(atHostTime hostTime: TimeInterval) -> TimeInterval {
+        let latency = outputLatency.isFinite ? max(0, outputLatency) : 0
+        return renderedTime(atHostTime: hostTime - latency)
+    }
+
+    private static func clamp(_ value: TimeInterval, duration: TimeInterval) -> TimeInterval {
+        guard value.isFinite else { return 0 }
+        let lower = max(0, value)
+        if duration.isFinite, duration > 0 {
+            return min(lower, duration)
+        }
+        return lower
+    }
+}
+
 /// Ordered events emitted on the main actor through `DabPlayerDelegate`.
 public enum PlayerEvent: Sendable {
     /// The public `state` property changed.

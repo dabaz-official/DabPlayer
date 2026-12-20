@@ -5,6 +5,22 @@ this file. Versions follow the semantic-versioning policy in
 [`docs/interface.md`](docs/interface.md); a package release is identified by
 its git tag.
 
+## Unreleased
+
+### Added
+
+- `PlayerClock` and `DabPlayer.clock()`, `renderedTime(atHostTime:)`, and
+  `audibleTime(atHostTime:)`: a lock-free, allocation-free pull API for
+  sampling the playback timeline at host display refresh rate. Render
+  callbacks publish atomic anchors from the rendered PCM timeline and
+  `AudioTimeStamp`/`mach_absolute_time` host time; `audibleTime` compensates
+  output-device latency once. `outputLatency` prefers
+  `AVAudioEngine.outputNode.presentationLatency`, falls back to
+  `AVAudioSession.outputLatency` (iOS) or CoreAudio default-device latency +
+  safety offset + stream latency (macOS), and is zero in manual rendering.
+  Existing `currentTime`, `PlayerProgress`, and 125 ms progress events are
+  unchanged.
+
 ## 1.1.0 - 2026-12-19
 
 ### Added
