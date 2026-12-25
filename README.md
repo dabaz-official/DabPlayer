@@ -5,7 +5,7 @@ the path from a remote or local audio resource to decoded PCM and speaker
 output; catalog, metadata, queue policy, persistence, and UI stay in the host
 app.
 
-> **Status:** v1.2 additive public API contract (see
+> **Status:** v1.3 additive public API contract (see
 > [`CHANGELOG.md`](CHANGELOG.md) and the versioning policy in
 > [`docs/interface.md`](docs/interface.md)). The production package at the
 > repository root implements the single-entry core — local/remote MP3, AAC/M4A,
@@ -20,8 +20,9 @@ app.
 > nodes, a mixed-output audio frame tap, an audio-clock-driven `PlayerClock`
 > timeline for display-link sampling (rendered and output-latency-compensated
 > audible time), the additive multi-deck `DabMixer`/`DabDeck` shared-engine mix
-> bus with silent prewarm, frame-aligned starts, per-deck clocks/events, and
-> sample-level gain envelopes, and an iOS `AVAudioSession`
+> bus with silent prewarm, frame-aligned starts, per-deck clocks/events,
+> sample-level gain envelopes, and public offline manual rendering for
+> deterministic stereo output, and an iOS `AVAudioSession`
 > interruption/route-change coordinator. Known validation and fixture limits
 > are recorded in `docs/phase-1-notes.md`, `docs/phase-2-notes.md`,
 > `docs/phase-3-notes.md`, `docs/flac-support.md`, and the hardware validation

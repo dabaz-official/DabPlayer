@@ -2,6 +2,48 @@ import AVFoundation
 import CDabPlayerRing
 import Foundation
 
+/// Rendering mode for a `DabMixer`.
+public enum DabMixerRenderingMode: Sendable, Equatable {
+    /// Real-time output through the shared system audio device.
+    case realtime
+    /// Offline rendering with no audio device; drive the mixer with
+    /// ``DabMixer/renderOffline(frames:)``.
+    case manualRendering
+}
+
+/// Stereo mixed-bus PCM frames produced by ``DabMixer/renderOffline(frames:)``.
+public struct DabMixerRenderedFrames: Sendable, Equatable {
+    /// Left-channel samples, one value per output frame.
+    public let left: [Float]
+    /// Right-channel samples, one value per output frame.
+    public let right: [Float]
+
+    /// Creates a rendered block from planar stereo samples.
+    public init(left: [Float], right: [Float]) {
+        self.left = left
+        self.right = right
+    }
+
+    /// Number of stereo frames (the shorter channel length).
+    public var frameCount: Int {
+        min(left.count, right.count)
+    }
+}
+
+/// Error thrown when offline manual rendering is unavailable or fails.
+public struct DabMixerRenderingError: Error, Sendable, Equatable, LocalizedError {
+    /// Diagnostic reason for the failure.
+    public let message: String
+
+    /// Creates a rendering error with a diagnostic message.
+    public init(message: String) {
+        self.message = message
+    }
+
+    /// Localized description matching `message`.
+    public var errorDescription: String? { message }
+}
+
 /// Main-actor multi-deck mixer facade. Decks created from one mixer share one
 /// `AVAudioEngine`, output graph, and stereo mix bus. Transport calls are
 /// synchronous requests; loading, decoding, and rendering run asynchronously.
@@ -37,15 +79,26 @@ public final class DabMixer {
     private var retiredTimelines: [(handle: DeckTimelineHandle, generation: UInt64)] = []
     private var retiredSchedules: [(handle: GainScheduleHandle, generation: UInt64)] = []
 
-    /// Creates a mixer with the given configuration and deck limits.
+    /// Creates a mixer with the given configuration, rendering mode, and deck
+    /// limits.
+    ///
+    /// `.realtime` is the default and matches single-device playback behavior.
+    /// `.manualRendering` configures an offline `AVAudioEngine` with no audio
+    /// device; call ``renderOffline(frames:)`` to produce deterministic stereo
+    /// output. Calling ``renderOffline(frames:)`` on a realtime mixer throws
+    /// ``DabMixerRenderingError``.
     public convenience init(
         configuration: DabPlayerConfiguration = .init(),
+        renderingMode: DabMixerRenderingMode = .realtime,
         maximumDeckCount: Int = 4,
         declickFrameCount: Int = 64
     ) {
+        let mode: PlaybackEngineMode = renderingMode == .manualRendering
+            ? .manualRendering
+            : .realtime
         self.init(
             configuration: configuration,
-            mode: .realtime,
+            mode: mode,
             maximumDeckCount: maximumDeckCount,
             declickFrameCount: declickFrameCount,
             byteSourceFactory: nil
@@ -153,6 +206,40 @@ public final class DabMixer {
     /// Mixed-bus audible timeline position at any monotonic host time.
     public func audibleTime(atHostTime hostTime: TimeInterval) -> TimeInterval? {
         clock()?.audibleTime(atHostTime: hostTime)
+    }
+
+    /// Renders the next `frames` mixed-output stereo frames in offline manual
+    /// rendering mode.
+    ///
+    /// The mixer must have been created with
+    /// ``DabMixerRenderingMode/manualRendering``. Rendering advances
+    /// ``renderedFrames`` and each active deck exactly as real-time output
+    /// would, including deck starts scheduled on the bus timeline, gain
+    /// envelopes, declick ramps, master volume, pause/stop, and natural end.
+    /// Non-positive `frames` returns an empty block. Failures are reported as
+    /// ``DabMixerRenderingError``.
+    @discardableResult
+    public func renderOffline(frames: Int) throws -> DabMixerRenderedFrames {
+        guard let engine else {
+            throw DabMixerRenderingError(message: "Audio engine is unavailable")
+        }
+        guard frames > 0 else {
+            return DabMixerRenderedFrames(left: [], right: [])
+        }
+        guard engine.isManualRendering else {
+            throw DabMixerRenderingError(
+                message: "manual rendering failed: offline rendering requires manual mode"
+            )
+        }
+        do {
+            try engine.startIfNeeded()
+            let rendered = try engine.renderOffline(maxFrames: frames)
+            return DabMixerRenderedFrames(left: rendered.left, right: rendered.right)
+        } catch let error as MixPlaybackEngineError {
+            throw DabMixerRenderingError(message: error.description)
+        } catch {
+            throw DabMixerRenderingError(message: String(describing: error))
+        }
     }
 
     // MARK: - Deck lifecycle

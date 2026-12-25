@@ -5,6 +5,35 @@ this file. Versions follow the semantic-versioning policy in
 [`docs/interface.md`](docs/interface.md); a package release is identified by
 its git tag.
 
+## 1.3.0 - 2026-12-25
+
+### Added
+
+- Public offline manual rendering for the multi-deck mixer:
+  `DabMixerRenderingMode` (`.realtime` / `.manualRendering`), the defaulted
+  `renderingMode:` parameter on `DabMixer.init`, `renderOffline(frames:)`,
+  `DabMixerRenderedFrames` (planar Float32 left/right samples and `frameCount`),
+  and diagnostic `DabMixerRenderingError`. A manual-rendering mixer uses an
+  offline `AVAudioEngine` with no audio device; `renderOffline(frames:)` starts
+  it on demand and synchronously advances the shared bus frame count, deck
+  clocks/positions, scheduled starts, gain envelopes, declick ramps, master
+  volume, pause/stop, and natural-end events. Non-positive frame counts return
+  an empty block; calling it on a realtime mixer throws without starting
+  hardware.
+- `DeckMixerTests` now drives real `DabMixer` instances through the public
+  manual-rendering API for all existing sample-accuracy mixer tests, plus
+  coverage that realtime mixers reject offline rendering and manual mixers
+  render silence deterministically. `docs/interface.md` and `README.md`
+  document the v1.3 additive contract.
+
+### Verification baseline
+
+- `swift test --filter DeckMixerTests`: 12 tests pass, driving the real
+  `DabMixer` through the public offline rendering API.
+- `swift test`: 118 tests executed (9 opt-in hardware tests skipped), 0 failures.
+- Generic iOS Simulator build (`xcodebuild -scheme DabPlayer ... build`):
+  passed.
+
 ## 1.2.0 - 2026-12-25
 
 ### Added

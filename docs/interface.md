@@ -1,17 +1,18 @@
 # DabPlayer Interface Contract
 
-> **Status:** v1.2 additive public API contract (see
+> **Status:** v1.3 additive public API contract (see
 > [`CHANGELOG.md`](../CHANGELOG.md)). The single-entry core, preloaded gapless
 > linear queue transitions, bounded byte-range MP3 seek (CBR/VBR,
 > matching-rate and resampled output), sequential ICY HTTP streaming with
 > metadata events, FLAC decoding/playback and bounded fixed-block seek,
 > built-in parametric equalizer, custom effect units, mixed-output audio tap,
 > the audio-clock-driven `PlayerClock` timeline, the additive multi-deck
-> `DabMixer` / `DabDeck` output-mix API with per-frame gain envelopes, and the
-> iOS interruption/route-change coordinator are implemented. Public Swift
-> spelling and defaults are covered by the versioning policy below; host setup
-> is illustrated in [`host-integration.md`](host-integration.md). The existing
-> single-deck `DabPlayer` public API and behavior are unchanged.
+> `DabMixer` / `DabDeck` output-mix API with per-frame gain envelopes and
+> public offline manual rendering, and the iOS interruption/route-change
+> coordinator are implemented. Public Swift spelling and defaults are covered
+> by the versioning policy below; host setup is illustrated in
+> [`host-integration.md`](host-integration.md). The existing single-deck
+> `DabPlayer` public API and behavior are unchanged.
 
 ## Design rules
 
@@ -295,9 +296,29 @@ extension DabPlayer {
 The additive `DabMixer` / `DabDeck` surface provides the multi-deck mechanism
 for a host or `DabMix` to schedule crossfades. It does not contain crossfade
 curves, transition policy, beat analysis, or AutoMix, and it does not alter
-`DabPlayer` or its linear queue.
+`DabPlayer` or its linear queue. It also includes a public offline
+manual-rendering mode for deterministic sample-level tests and host offline
+processing.
 
 ```swift
+public enum DabMixerRenderingMode: Sendable, Equatable {
+    case realtime
+    case manualRendering
+}
+
+public struct DabMixerRenderedFrames: Sendable, Equatable {
+    public let left: [Float]
+    public let right: [Float]
+    public init(left: [Float], right: [Float])
+    public var frameCount: Int { get }
+}
+
+public struct DabMixerRenderingError: Error, Sendable, Equatable, LocalizedError {
+    public let message: String
+    public init(message: String)
+    public var errorDescription: String? { get }
+}
+
 public struct DeckID: Hashable, Sendable, ExpressibleByStringLiteral,
                       CustomStringConvertible {
     public let rawValue: String
@@ -351,11 +372,14 @@ public protocol DabMixerDelegate: AnyObject {
 
 @MainActor
 public final class DabMixer {
-    public init(
+    public convenience init(
         configuration: DabPlayerConfiguration = .init(),
+        renderingMode: DabMixerRenderingMode = .realtime,
         maximumDeckCount: Int = 4,
         declickFrameCount: Int = 64
     )
+    public func renderOffline(frames: Int) throws -> DabMixerRenderedFrames
+
     public let configuration: DabPlayerConfiguration
     public let sampleRate: Double
     public let maximumDeckCount: Int
@@ -420,6 +444,21 @@ public final class DabDeck {
 
 ### Mixing and deck lifecycle
 
+- **Offline manual rendering:** `init(configuration:renderingMode:...)` with
+  `.manualRendering` creates an offline `AVAudioEngine` with no audio device.
+  `renderOffline(frames:)` is a synchronous main-actor call that renders the
+  next `frames` stereo mixed-bus samples and returns them as
+  `DabMixerRenderedFrames` (planar Float32 left/right arrays, both length
+  `frames`; `frameCount` is the shorter channel length). The call starts the
+  offline engine on demand, advances `DabMixer.renderedFrames`, deck frame
+  positions/clocks, scheduled `start(atBusFrame:)` boundaries, gain envelopes,
+  declick ramps, master volume, pause/stop transitions, and natural-end events
+  exactly as real-time rendering does. Non-positive `frames` returns an empty
+  block without touching the engine. Calling `renderOffline(frames:)` on a
+  `.realtime` mixer throws `DabMixerRenderingError` without starting hardware.
+  Offline render failures are also thrown as `DabMixerRenderingError` with a
+  diagnostic `message`. Realtime behavior is unchanged when `renderingMode` is
+  omitted; the mode is fixed for the mixer's lifetime.
 - **One shared output graph:** every deck made from a `DabMixer` shares its
   single `AVAudioEngine`, source node, main mixer, and stereo output bus. All
   active decks are summed by the C mix callback; there is no per-deck engine.
@@ -595,9 +634,10 @@ public final class DabDeck {
 Known limits of this additive surface: stereo output only; no per-deck
 time-pitch/rate, equalizer, or custom `AVAudioUnit` chains on `DabMixer` (use
 the single-deck `DabPlayer` effects surface or add them in a future ADR);
-output-route failure is bus-wide; manual-rendering and local-fixture tests are
-the contract tests, while live-device route validation for the mix graph
-remains a hardware validation item like the single-deck engine.
+output-route failure is bus-wide; `.manualRendering` with
+`renderOffline(frames:)` gives deterministic offline output and local-fixture
+tests remain the contract tests, while live-device route validation for the mix
+graph remains a hardware validation item like the single-deck engine.
 
 ## Queue and auto-advance
 
@@ -866,11 +906,12 @@ The integration sequence and a minimal Swift example are in
   `AudioSource`, `ResolveReason`, `LoopMode`, `PlayerState`, `PlayerEvent`,
   `PlayerProgress`, `PlayerClock`, `PlayerError`, `EqualizerBand`,
   `AudioFrameTap`, `RetryPolicy`, `DabPlayerConfiguration`, the additive
-  multi-deck surface `DabMixer`, `DabDeck`, `DabMixerDelegate`, `DeckID`,
-  `DeckState`, `DeckProgress`, `DeckEvent`, `DeckGainPoint`,
-  `DeckGainEnvelope`, and the iOS-only `DabAudioSessionCoordinator`, including
-  their public members. Internal targets, `Spike/`, tests, and validation
-  notes are not public API.
+  multi-deck surface `DabMixer`, `DabDeck`, `DabMixerDelegate`,
+  `DabMixerRenderingMode`, `DabMixerRenderedFrames`,
+  `DabMixerRenderingError`, `DeckID`, `DeckState`, `DeckProgress`,
+  `DeckEvent`, `DeckGainPoint`, `DeckGainEnvelope`, and the iOS-only
+  `DabAudioSessionCoordinator`, including their public members. Internal
+  targets, `Spike/`, tests, and validation notes are not public API.
 - **Version policy:** semantic versioning for SwiftPM source compatibility.
   A major version is required to remove or rename public API or to change
   documented playback, timing, queue, seek, or trimming semantics. Additive
@@ -891,6 +932,13 @@ The integration sequence and a minimal Swift example are in
   mixing surface and per-frame gain envelopes without changing any existing
   `DabPlayer` public member or single-deck behavior. Because it is additive
   with existing defaults intact, it is a minor (1.2.0) release.
+- **v1.3 additive offline mixer rendering:** `DabMixerRenderingMode`,
+  `DabMixerRenderedFrames`, `DabMixerRenderingError`, the
+  `renderingMode:` defaulted initializer parameter, and
+  `DabMixer.renderOffline(frames:)` add deterministic offline manual rendering
+  for the multi-deck mixer without changing realtime defaults or any existing
+  public member. Because it is additive with existing defaults intact, it is a
+  minor (1.3.0) release.
 - **v1.0 scope:** MP3 (MPEG Layer III), AAC/M4A, and native FLAC through
   AudioToolbox; local files and fixed-length HTTP Range remote sources;
   sequential ICY streams with metadata snapshots; preloaded gapless linear

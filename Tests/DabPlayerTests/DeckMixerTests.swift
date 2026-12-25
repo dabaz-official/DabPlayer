@@ -89,19 +89,18 @@ final class DeckMixerTests: XCTestCase {
     ) -> DabMixer {
         DabMixer(
             configuration: manualConfiguration(),
-            mode: .manualRendering,
+            renderingMode: .manualRendering,
             maximumDeckCount: maximumDecks,
             declickFrameCount: declickFrames
         )
     }
 
     private func render(_ mixer: DabMixer, frames: Int) throws -> StereoSamples {
-        let engine = try XCTUnwrap(mixer.engine)
         var left: [Float] = []
         var right: [Float] = []
         while left.count < frames {
             let chunk = min(4_096, frames - left.count)
-            let rendered = try engine.renderOffline(maxFrames: chunk)
+            let rendered = try mixer.renderOffline(frames: chunk)
             XCTAssertEqual(rendered.frameCount, chunk)
             left.append(contentsOf: rendered.left)
             right.append(contentsOf: rendered.right)
@@ -550,6 +549,32 @@ final class DeckMixerTests: XCTestCase {
         mixer.volume = 0
         let silent = try render(mixer, frames: 64)
         XCTAssertTrue(silent.left.allSatisfy { abs($0) < 1e-6 })
+    }
+
+    func testOfflineRenderRequiresManualRenderingMode() throws {
+        let realtime = DabMixer(
+            configuration: manualConfiguration(),
+            renderingMode: .realtime,
+            maximumDeckCount: 2,
+            declickFrameCount: 0
+        )
+        XCTAssertThrowsError(try realtime.renderOffline(frames: 16)) { error in
+            guard let renderingError = error as? DabMixerRenderingError else {
+                XCTFail("expected DabMixerRenderingError, got \(error)")
+                return
+            }
+            XCTAssertFalse(renderingError.message.isEmpty)
+        }
+
+        let manual = makeMixer(maximumDecks: 2, declickFrames: 0)
+        let empty = try manual.renderOffline(frames: 0)
+        XCTAssertEqual(empty.frameCount, 0)
+        XCTAssertTrue(empty.left.isEmpty)
+        XCTAssertTrue(empty.right.isEmpty)
+        let silence = try manual.renderOffline(frames: 32)
+        XCTAssertEqual(silence.frameCount, 32)
+        XCTAssertTrue(silence.left.allSatisfy { $0 == 0 })
+        XCTAssertTrue(silence.right.allSatisfy { $0 == 0 })
     }
 
     func testNaturalEndEventsBusClockAndTap() async throws {
