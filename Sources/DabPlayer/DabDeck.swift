@@ -1,0 +1,1021 @@
+import CDabPlayerRing
+import Foundation
+
+private enum DeckSeekSettleTarget {
+    case ready
+    case paused
+    case playing
+}
+
+private final class DeckManaged: @unchecked Sendable {
+    let token: UInt64
+    let entry: AudioEntry
+    let ring: PCMRingBuffer
+    var timeline: DeckTimelineHandle?
+    var producerTask: Task<Void, Never>?
+    let isSeek: Bool
+    var seekBaseTime: TimeInterval
+    var seekStartFrame: Int64
+    var pendingInitialStartTime: TimeInterval?
+    var resolvedSource: AudioSource?
+    var resolvedByteSource: (any ByteSource)?
+    var duration: TimeInterval = 0
+    var isSeekable = false
+    var startupReady = false
+    var producerFinished = false
+    var totalDecodedFrames: Int64 = 0
+    var pendingMetadata: [[String: String]] = []
+    var shouldPlay = false
+    var scheduledStartBusFrame: Int64?
+    var settleTarget: DeckSeekSettleTarget = .ready
+    var pauseSettled = false
+
+    init(
+        token: UInt64,
+        entry: AudioEntry,
+        ring: PCMRingBuffer,
+        timeline: DeckTimelineHandle?,
+        isSeek: Bool,
+        seekBaseTime: TimeInterval,
+        seekStartFrame: Int64,
+        pendingInitialStartTime: TimeInterval?,
+        shouldPlay: Bool,
+        scheduledStartBusFrame: Int64?,
+        settleTarget: DeckSeekSettleTarget
+    ) {
+        self.token = token
+        self.entry = entry
+        self.ring = ring
+        self.timeline = timeline
+        self.isSeek = isSeek
+        self.seekBaseTime = seekBaseTime
+        self.seekStartFrame = seekStartFrame
+        self.pendingInitialStartTime = pendingInitialStartTime
+        self.shouldPlay = shouldPlay
+        self.scheduledStartBusFrame = scheduledStartBusFrame
+        self.settleTarget = settleTarget
+    }
+}
+
+/// One independent playback deck mixed into a shared `DabMixer` bus.
+///
+/// All transport calls are main-actor synchronous requests. Loading,
+/// resolution, decoding, and rendering run asynchronously; the deck holds its
+/// own PCM ring, audio clock, gain state, progress, and error reporting.
+@MainActor
+public final class DabDeck {
+    /// Stable deck id within the mixer.
+    public let id: DeckID
+    /// Current public state of this deck.
+    public private(set) var state: DeckState = .idle
+    /// Entry currently loaded on this deck; retained for `.ended` and `.failed`
+    /// info until `stop()`, `unload()`, `release()`, or a new `prepare`.
+    public private(set) var currentEntry: AudioEntry?
+    /// Alias for `currentEntry`.
+    public var entry: AudioEntry? { currentEntry }
+    /// Entry id alias for convenience.
+    public var entryID: String? { currentEntry?.id }
+    /// Entry duration in seconds; zero when unknown or not loaded.
+    public private(set) var duration: TimeInterval = 0
+    /// Whether the loaded entry supports seeking.
+    public private(set) var isSeekable = false
+    /// Scalar deck gain in `0...1`.
+    public var gain: Float {
+        get { gainStorage }
+        set {
+            guard !released else { return }
+            let value = newValue.isFinite ? newValue : 1
+            let clamped = min(max(value, 0), 1)
+            gainStorage = clamped
+            if gainEnvelope != nil {
+                setScheduleInternal(nil)
+            }
+            control.setScalarGain(clamped)
+        }
+    }
+    /// Currently scheduled gain envelope, or nil when scalar gain applies.
+    public private(set) var gainEnvelope: DeckGainEnvelope?
+    /// Whether the most recent render buffer for this deck had missing data.
+    public var lastRenderUnderrun: Bool {
+        control.lastRenderUnderrun
+    }
+
+    /// Current playback position in seconds on the deck's local entry timeline.
+    public var currentTime: TimeInterval {
+        switch state {
+        case .idle, .stopped:
+            return 0
+        case .ended:
+            return terminalTime
+        case .failed:
+            return terminalTime
+        default:
+            guard let managed else { return 0 }
+            var position = managed.seekBaseTime + Double(managed.ring.framesRead) / sampleRate
+            if managed.duration > 0 {
+                position = min(position, managed.duration)
+            }
+            return max(0, position)
+        }
+    }
+
+    /// Rendered timeline position in seconds; alias for `currentTime` in the
+    /// same `PlayerClock` rendered-time domain.
+    public var renderedTime: TimeInterval { currentTime }
+
+    /// Absolute output-rate PCM frame on the entry timeline. Frame zero is the
+    /// first entry frame; seek positions are reflected as frame offsets. This
+    /// read is lock-free and frame-accurate between renders.
+    public var renderedFrame: Int64 {
+        switch state {
+        case .idle, .stopped:
+            return 0
+        case .ended, .failed:
+            return terminalFrame
+        default:
+            guard let managed else { return 0 }
+            let frame = managed.seekStartFrame + Int64(managed.ring.framesRead)
+            if managed.duration > 0 {
+                let maximum = Int64((managed.duration * sampleRate).rounded())
+                return min(max(0, frame), maximum)
+            }
+            return max(0, frame)
+        }
+    }
+
+    /// Absolute buffered position on the `currentTime` timeline, or nil when
+    /// unknown/not applicable.
+    public var bufferedTime: TimeInterval? {
+        switch state {
+        case .idle, .stopped, .ended, .failed:
+            return nil
+        default:
+            guard let managed, managed.duration > 0 else { return nil }
+            let buffered = managed.seekBaseTime
+                + Double(managed.ring.framesWritten) / sampleRate
+            return min(managed.duration, max(managed.seekBaseTime, buffered))
+        }
+    }
+
+    /// Lightweight pull snapshot of this deck's audio-clock timeline in the
+    /// same `PlayerClock` domain as `DabPlayer.clock()`. Returns nil only when
+    /// the mixer's audio engine is unavailable or the deck was released.
+    public func clock() -> PlayerClock? {
+        guard !released, mixer?.engine != nil else { return nil }
+        var snapshot = DRPlayerClockSnapshot()
+        DRPlayerClockRead(control.clockHandle, &snapshot)
+        let latency = max(0, DRPlayerClockOutputLatency(control.clockHandle))
+        return PlayerClock(snapshot: snapshot, outputLatency: latency)
+    }
+
+    /// Rendered timeline position at any monotonic host time in seconds.
+    public func renderedTime(atHostTime hostTime: TimeInterval) -> TimeInterval? {
+        clock()?.renderedTime(atHostTime: hostTime)
+    }
+
+    /// Audible timeline position at any monotonic host time in seconds.
+    public func audibleTime(atHostTime hostTime: TimeInterval) -> TimeInterval? {
+        clock()?.audibleTime(atHostTime: hostTime)
+    }
+
+    private(set) var released = false
+    let control: DeckMixControl
+    let slot: Int
+
+    /// Internal test observation: the producer has decoded/written every frame.
+    internal var hasBufferedFullEntry: Bool {
+        guard let managed else { return false }
+        return managed.producerFinished
+            && Int64(managed.ring.framesWritten) >= managed.totalDecodedFrames
+    }
+    private weak var mixer: DabMixer?
+    private let sampleRate: Double
+    private var gainStorage: Float = 1.0
+    private var managed: DeckManaged?
+    private var scheduleHandle: GainScheduleHandle?
+    private var nextTokenGenerator: UInt64 = 0
+    private var terminalTime: TimeInterval = 0
+    private var terminalFrame: Int64 = 0
+
+    init(id: DeckID, mixer: DabMixer, control: DeckMixControl, slot: Int) {
+        self.id = id
+        self.mixer = mixer
+        self.control = control
+        self.slot = slot
+        self.sampleRate = mixer.sampleRate
+        control.setDeclickFrames(mixer.declickFrameCount)
+        control.setScalarGain(gainStorage)
+    }
+
+    deinit {
+        managed?.producerTask?.cancel()
+    }
+
+    // MARK: - Transport
+
+    /// Loads and prewarms `entry` to the ready (silent, buffered, paused at the
+    /// prepared position) state without producing audible output. Replaces any
+    /// current entry and clears any previous gain envelope; scalar `gain` is
+    /// retained.
+    public func prepare(_ entry: AudioEntry, from time: TimeInterval = 0) {
+        let requested = time.isFinite ? max(0, time) : 0
+        prepareInternal(
+            entry,
+            initialTime: requested > 0 ? requested : nil,
+            shouldPlay: false,
+            scheduledStartBusFrame: nil
+        )
+    }
+
+    /// Frame-addressed variant of `prepare(_:from:)`.
+    public func prepare(_ entry: AudioEntry, fromFrame frame: Int64) {
+        let clamped = max(0, frame)
+        prepareInternal(
+            entry,
+            initialTime: clamped > 0 ? Double(clamped) / sampleRate : nil,
+            shouldPlay: false,
+            scheduledStartBusFrame: nil
+        )
+    }
+
+    /// Alias of `prepare(_:from:)`.
+    public func load(_ entry: AudioEntry, from time: TimeInterval = 0) {
+        prepare(entry, from: time)
+    }
+
+    /// Loads `entry` and starts it as soon as the startup buffer is ready.
+    public func play(_ entry: AudioEntry, from time: TimeInterval = 0) {
+        let requested = time.isFinite ? max(0, time) : 0
+        prepareInternal(
+            entry,
+            initialTime: requested > 0 ? requested : nil,
+            shouldPlay: true,
+            scheduledStartBusFrame: nil
+        )
+    }
+
+    /// Starts a ready or paused deck from its current position. If the deck is
+    /// still loading/buffering, playback is queued and starts on readiness.
+    public func start() {
+        requestPlay(scheduledStartBusFrame: nil)
+    }
+
+    /// Starts a ready or paused deck at an exact absolute mixed-bus output
+    /// frame. Frames before that bus frame remain silent; the deck consumes
+    /// from its first entry frame at the scheduled boundary.
+    public func start(atBusFrame frame: Int64) {
+        requestPlay(scheduledStartBusFrame: max(0, frame))
+    }
+
+    /// Starts at an absolute mixed-bus time in seconds.
+    public func start(atBusTime time: TimeInterval) {
+        guard time.isFinite else {
+            start(atBusFrame: 0)
+            return
+        }
+        let frame = Int64((max(0, time) * sampleRate).rounded())
+        start(atBusFrame: frame)
+    }
+
+    /// Resumes a paused deck. Equivalent to `start()` for paused state.
+    public func resume() {
+        guard case .paused = state else { return }
+        requestPlay(scheduledStartBusFrame: nil)
+    }
+
+    /// Pauses the deck. The short declick tail (if configured) may consume a
+    /// bounded number of frames before the position freezes.
+    public func pause() {
+        guard !released, case .playing(let entryID) = state, let managed else {
+            return
+        }
+        let pauseSnapshot = progressSnapshot()
+        control.setPlaying(false, startBusFrame: 0)
+        managed.shouldPlay = false
+        managed.scheduledStartBusFrame = nil
+        managed.pauseSettled = false
+        syncClockFrozen(time: currentTime, duration: duration)
+        state = .paused(entryID: entryID)
+        emit(.progress(pauseSnapshot))
+        emit(.stateChanged(state))
+        mixer?.updateTimer()
+    }
+
+    /// Stops this deck and clears its active entry. Other decks keep playing.
+    public func stop() {
+        guard !released else { return }
+        guard state != .idle && state != .stopped else {
+            detachManagedIfIdle()
+            return
+        }
+        let previousState = state
+        let hadEntry = currentEntry != nil
+        let finalSnapshot = progressSnapshot()
+        managed?.producerTask?.cancel()
+        managed?.producerTask = nil
+        managed?.shouldPlay = false
+        managed?.scheduledStartBusFrame = nil
+        control.setPlaying(false, startBusFrame: 0)
+        setScheduleInternal(nil)
+        terminalTime = 0
+        terminalFrame = 0
+        state = .stopped
+        currentEntry = nil
+        duration = 0
+        isSeekable = false
+        syncClockFrozen(time: 0, duration: 0)
+        if previousState != .idle && previousState != .stopped {
+            emit(.progress(finalSnapshot))
+        }
+        emit(.stateChanged(.stopped))
+        if hadEntry {
+            emit(.currentEntryChanged(entryID: nil))
+        }
+        if !control.consuming {
+            detachManagedNow()
+        }
+        mixer?.updateTimer()
+    }
+
+    /// Stops immediately and releases the loaded entry/ring; the deck remains
+    /// reusable and returns to `.idle`. No declick tail is rendered by unload.
+    public func unload() {
+        guard !released else { return }
+        let hadEntry = currentEntry != nil
+        let previousState = state
+        detachManagedNow()
+        setScheduleInternal(nil)
+        control.setPlaying(false, startBusFrame: 0)
+        terminalTime = 0
+        terminalFrame = 0
+        currentEntry = nil
+        duration = 0
+        isSeekable = false
+        state = .idle
+        syncClockFrozen(time: 0, duration: 0)
+        if previousState != .idle {
+            emit(.stateChanged(.idle))
+        }
+        if hadEntry {
+            emit(.currentEntryChanged(entryID: nil))
+        }
+        mixer?.updateTimer()
+    }
+
+    /// Stops and removes this deck from its mixer. The deck becomes inert;
+    /// other decks remain unaffected. The mixer slot can be reused.
+    public func release() {
+        guard !released else { return }
+        mixer?.removeDeck(id)
+    }
+
+    /// Seek to `time` in seconds on the current entry timeline. Clamped to
+    /// `0...duration`; ignored when not seekable, no entry is active, or the
+    /// position is non-finite. Preserves playing/paused/ready intent and
+    /// settles through `.buffering`.
+    public func seek(to time: TimeInterval) {
+        guard !released,
+              let mixer,
+              let current = managed,
+              let entry = currentEntry,
+              time.isFinite,
+              isSeekable,
+              duration > 0
+        else {
+            return
+        }
+        let settleTarget: DeckSeekSettleTarget
+        switch state {
+        case .playing:
+            settleTarget = .playing
+        case .paused:
+            settleTarget = .paused
+        case .ready:
+            settleTarget = .ready
+        default:
+            return
+        }
+        let clamped = min(max(time, 0), duration)
+        let targetFrame = Int64((clamped * sampleRate).rounded())
+
+        current.producerTask?.cancel()
+        guard let ring = PCMRingBuffer(capacityFrames: mixer.ringCapacity()) else {
+            failDeck(
+                PlayerError(code: .audioOutput, message: "Could not allocate PCM buffer"),
+                entryID: entry.id
+            )
+            return
+        }
+        ring.timelineBaseTime = clamped
+        ring.timelineDuration = duration
+        guard let timeline = DeckTimelineHandle(ring: ring, baseFrame: targetFrame) else {
+            failDeck(
+                PlayerError(code: .audioOutput, message: "Could not allocate deck timeline"),
+                entryID: entry.id
+            )
+            return
+        }
+        control.setPlaying(false, startBusFrame: 0)
+        let oldTimeline = current.timeline
+        control.replaceTimeline(timeline)
+        if let oldTimeline {
+            mixer.retireTimeline(oldTimeline)
+        }
+
+        let token = allocateToken()
+        let newManaged = DeckManaged(
+            token: token,
+            entry: entry,
+            ring: ring,
+            timeline: timeline,
+            isSeek: true,
+            seekBaseTime: clamped,
+            seekStartFrame: targetFrame,
+            pendingInitialStartTime: nil,
+            shouldPlay: settleTarget == .playing,
+            scheduledStartBusFrame: nil,
+            settleTarget: settleTarget
+        )
+        newManaged.resolvedSource = current.resolvedSource
+        newManaged.resolvedByteSource = current.resolvedByteSource
+        managed = newManaged
+
+        state = .buffering(entryID: entry.id)
+        syncClockFrozen(time: clamped, duration: duration)
+        emit(.stateChanged(state))
+        emit(.progress(progressSnapshot()))
+
+        let producer = PlaybackProducer(
+            entry: entry,
+            configuration: mixer.configuration,
+            sampleRate: sampleRate,
+            ring: ring,
+            startupFrames: mixer.startupThreshold(capacity: ring.capacityFrames),
+            startFrame: targetFrame,
+            generation: token,
+            initialResolveReason: .initialLoad,
+            byteSourceFactory: mixer.byteSourceFactory,
+            initialSource: current.resolvedSource,
+            initialByteSource: current.resolvedByteSource
+        ) { [weak self] event, eventToken in
+            await self?.handle(event: event, generation: eventToken)
+        }
+        newManaged.producerTask = Task.detached(priority: .userInitiated) {
+            await producer.run()
+        }
+        mixer.updateTimer()
+    }
+
+    // MARK: - Gain envelope
+
+    /// Schedules a sample-level gain envelope. `nil` or an empty envelope
+    /// clears automation and returns to scalar `gain`.
+    public func setGainEnvelope(_ envelope: DeckGainEnvelope?) {
+        guard !released else { return }
+        if let envelope, !envelope.points.isEmpty {
+            guard let handle = GainScheduleHandle(envelope: envelope) else { return }
+            let old = scheduleHandle
+            control.setSchedule(handle)
+            scheduleHandle = handle
+            gainEnvelope = envelope
+            if let old {
+                mixer?.retireSchedule(old)
+            }
+        } else {
+            setScheduleInternal(nil)
+        }
+    }
+
+    private func setScheduleInternal(_ schedule: GainScheduleHandle?) {
+        let old = scheduleHandle
+        control.setSchedule(schedule)
+        scheduleHandle = schedule
+        gainEnvelope = schedule?.envelope
+        if let old {
+            mixer?.retireSchedule(old)
+        }
+    }
+
+    // MARK: - Preparation internals
+
+    private func prepareInternal(
+        _ entry: AudioEntry,
+        initialTime: TimeInterval?,
+        shouldPlay: Bool,
+        scheduledStartBusFrame: Int64?
+    ) {
+        guard !released, let mixer, mixer.engine != nil else {
+            return
+        }
+        let previousEntryID = currentEntry?.id
+        cancelManagedForReplacement()
+        currentEntry = entry
+        duration = 0
+        isSeekable = false
+        terminalTime = 0
+        terminalFrame = 0
+        state = .loading(entryID: entry.id)
+        syncClockFrozen(time: 0, duration: 0)
+
+        if previousEntryID != entry.id {
+            emit(.currentEntryChanged(entryID: entry.id))
+        }
+        emit(.stateChanged(state))
+
+        guard entry.source != nil || entry.resolver != nil else {
+            failDeck(
+                PlayerError(
+                    code: .invalidSource,
+                    message: "AudioEntry has neither source nor resolver"
+                ),
+                entryID: entry.id
+            )
+            return
+        }
+        guard let ring = PCMRingBuffer(capacityFrames: mixer.ringCapacity()) else {
+            failDeck(
+                PlayerError(code: .audioOutput, message: "Could not allocate PCM buffer"),
+                entryID: entry.id
+            )
+            return
+        }
+        ring.timelineBaseTime = 0
+        ring.timelineDuration = 0
+        guard let timeline = DeckTimelineHandle(ring: ring, baseFrame: 0) else {
+            failDeck(
+                PlayerError(code: .audioOutput, message: "Could not allocate deck timeline"),
+                entryID: entry.id
+            )
+            return
+        }
+        control.replaceTimeline(timeline)
+        control.setScalarGain(gainStorage)
+
+        do {
+            try mixer.startEngineIfNeeded()
+        } catch {
+            failDeck(
+                PlayerError(
+                    code: .audioOutput,
+                    message: "Could not start audio output",
+                    underlyingDescription: String(describing: error)
+                ),
+                entryID: entry.id
+            )
+            return
+        }
+
+        let token = allocateToken()
+        let newManaged = DeckManaged(
+            token: token,
+            entry: entry,
+            ring: ring,
+            timeline: timeline,
+            isSeek: false,
+            seekBaseTime: 0,
+            seekStartFrame: 0,
+            pendingInitialStartTime: initialTime,
+            shouldPlay: shouldPlay,
+            scheduledStartBusFrame: scheduledStartBusFrame,
+            settleTarget: .ready
+        )
+        managed = newManaged
+
+        let producer = PlaybackProducer(
+            entry: entry,
+            configuration: mixer.configuration,
+            sampleRate: sampleRate,
+            ring: ring,
+            startupFrames: mixer.startupThreshold(capacity: ring.capacityFrames),
+            startFrame: 0,
+            initialStartTime: initialTime,
+            generation: token,
+            initialResolveReason: .initialLoad,
+            byteSourceFactory: mixer.byteSourceFactory
+        ) { [weak self] event, eventToken in
+            await self?.handle(event: event, generation: eventToken)
+        }
+        newManaged.producerTask = Task.detached(priority: .userInitiated) {
+            await producer.run()
+        }
+        mixer.updateTimer()
+    }
+
+    private func cancelManagedForReplacement() {
+        if let managed {
+            managed.producerTask?.cancel()
+            managed.producerTask = nil
+        }
+        control.replaceTimeline(nil)
+        if let oldTimeline = managed?.timeline {
+            mixer?.retireTimeline(oldTimeline)
+            managed?.timeline = nil
+        }
+        managed = nil
+        setScheduleInternal(nil)
+    }
+
+    private func detachManagedNow() {
+        guard let managed else { return }
+        managed.producerTask?.cancel()
+        managed.producerTask = nil
+        control.replaceTimeline(nil)
+        if let timeline = managed.timeline {
+            mixer?.retireTimeline(timeline)
+            managed.timeline = nil
+        }
+        self.managed = nil
+    }
+
+    private func detachManagedIfIdle() {
+        guard managed != nil, !control.consuming else { return }
+        detachManagedNow()
+    }
+
+    private func allocateToken() -> UInt64 {
+        nextTokenGenerator &+= 1
+        return nextTokenGenerator
+    }
+
+    // MARK: - Start/resume internals
+
+    private func requestPlay(scheduledStartBusFrame: Int64?) {
+        guard !released, let mixer else { return }
+        switch state {
+        case .ready, .paused:
+            guard let managed else { return }
+            do {
+                try mixer.startEngineIfNeeded()
+            } catch {
+                failDeck(
+                    PlayerError(
+                        code: .audioOutput,
+                        message: "Could not start audio output",
+                        underlyingDescription: String(describing: error)
+                    ),
+                    entryID: managed.entry.id
+                )
+                return
+            }
+            beginPlaying(managed, scheduledStartBusFrame: scheduledStartBusFrame)
+            mixer.updateTimer()
+        case .loading, .buffering:
+            guard let managed else { return }
+            managed.shouldPlay = true
+            managed.scheduledStartBusFrame = scheduledStartBusFrame
+        case .playing:
+            if let scheduledStartBusFrame, let managed,
+               scheduledStartBusFrame > mixer.currentBusFrame() {
+                managed.scheduledStartBusFrame = scheduledStartBusFrame
+            }
+        default:
+            return
+        }
+    }
+
+    private func beginPlaying(_ managed: DeckManaged, scheduledStartBusFrame: Int64?) {
+        guard let mixer else { return }
+        let currentBus = mixer.currentBusFrame()
+        let targetBus = scheduledStartBusFrame ?? currentBus
+        let isFutureScheduled = scheduledStartBusFrame != nil && targetBus > currentBus
+        control.setPlaying(true, startBusFrame: targetBus)
+        managed.shouldPlay = true
+        managed.scheduledStartBusFrame = nil
+        managed.pauseSettled = false
+        state = .playing(entryID: managed.entry.id)
+        if isFutureScheduled {
+            syncClockFrozen(time: currentTime, duration: duration)
+            DRPlayerClockSetPlaybackRate(control.clockHandle, 1.0)
+            DRPlayerClockSetAdvancingAllowed(control.clockHandle, 1)
+        } else {
+            syncClockAdvancing(time: currentTime, duration: duration)
+        }
+        emit(.stateChanged(state))
+        mixer.updateTimer()
+    }
+
+    // MARK: - Producer events
+
+    private func handle(event: PipelineEvent, generation: UInt64) {
+        guard !released, let managed, managed.token == generation else { return }
+        switch event {
+        case .opened(
+            let openedDuration,
+            let seekable,
+            _,
+            let source,
+            let byteSource
+        ):
+            managed.duration = max(0, openedDuration)
+            managed.isSeekable = seekable
+            managed.resolvedSource = source
+            managed.resolvedByteSource = byteSource
+            if let requested = managed.pendingInitialStartTime {
+                managed.pendingInitialStartTime = nil
+                if managed.isSeekable, managed.duration > 0 {
+                    let clamped = min(max(requested, 0), managed.duration)
+                    if clamped > 0 {
+                        managed.seekBaseTime = clamped
+                        managed.seekStartFrame = Int64((clamped * sampleRate).rounded())
+                    }
+                }
+            }
+            managed.ring.timelineBaseTime = managed.seekBaseTime
+            managed.ring.timelineDuration = managed.duration
+            if let oldTimeline = managed.timeline,
+               oldTimeline.baseFrame != managed.seekStartFrame,
+               let newTimeline = DeckTimelineHandle(
+                   ring: managed.ring,
+                   baseFrame: managed.seekStartFrame
+               ) {
+                control.replaceTimeline(newTimeline)
+                managed.timeline = newTimeline
+                mixer?.retireTimeline(oldTimeline)
+            }
+            duration = managed.duration
+            isSeekable = managed.isSeekable
+            syncClockFrozen(time: currentTime, duration: duration)
+        case .startupReady:
+            managed.startupReady = true
+            flushPendingMetadata(for: managed)
+            if managed.shouldPlay {
+                beginPlaying(
+                    managed,
+                    scheduledStartBusFrame: managed.scheduledStartBusFrame
+                )
+                emit(.progress(progressSnapshot()))
+            } else if managed.isSeek && managed.settleTarget == .paused {
+                state = .paused(entryID: managed.entry.id)
+                syncClockFrozen(time: currentTime, duration: duration)
+                emit(.progress(progressSnapshot()))
+                emit(.stateChanged(state))
+                mixer?.updateTimer()
+            } else {
+                state = .ready(entryID: managed.entry.id)
+                syncClockFrozen(time: currentTime, duration: duration)
+                emit(.progress(progressSnapshot()))
+                emit(.stateChanged(state))
+                mixer?.updateTimer()
+            }
+        case .retrying(_, _, _):
+            if case .playing(let entryID) = state {
+                state = .buffering(entryID: entryID)
+                emit(.stateChanged(state))
+            }
+        case .resumed:
+            if case .buffering(let entryID) = state,
+               managed.startupReady,
+               managed.shouldPlay {
+                state = .playing(entryID: entryID)
+                syncClockAdvancing(time: currentTime, duration: duration)
+                emit(.stateChanged(state))
+            }
+        case .failed(let error):
+            failDeck(error, entryID: managed.entry.id)
+        case .finished(let frames):
+            managed.producerFinished = true
+            managed.totalDecodedFrames = max(0, frames)
+            if case .playing = state, managed.producerFinished,
+               Int64(managed.ring.framesRead) >= managed.totalDecodedFrames {
+                _ = maybeFinishNaturalEnd(managed)
+            }
+        case .metadata(let fields):
+            if state.isAudibleOrReady {
+                emit(.metadata(fields))
+            } else {
+                if managed.pendingMetadata.count >= 128 {
+                    managed.pendingMetadata.removeFirst()
+                }
+                managed.pendingMetadata.append(fields)
+            }
+        }
+    }
+
+    private func flushPendingMetadata(for managed: DeckManaged) {
+        guard !managed.pendingMetadata.isEmpty else { return }
+        let pending = managed.pendingMetadata
+        managed.pendingMetadata.removeAll(keepingCapacity: true)
+        for fields in pending {
+            emit(.metadata(fields))
+        }
+    }
+
+    // MARK: - End, failure, and progress
+
+    private func maybeFinishNaturalEnd(_ managed: DeckManaged) -> Bool {
+        guard case .playing(let entryID) = state else { return false }
+        let consumed = Int64(managed.ring.framesRead)
+        let exhausted = control.naturalEnded
+            || (managed.producerFinished && consumed >= managed.totalDecodedFrames)
+        guard exhausted, managed.startupReady else { return false }
+        finishNaturalEnd(managed, entryID: entryID)
+        return true
+    }
+
+    private func finishNaturalEnd(_ managed: DeckManaged, entryID: String) {
+        var finalTime = managed.seekBaseTime
+            + Double(managed.ring.framesRead) / sampleRate
+        if managed.duration > 0 {
+            finalTime = min(finalTime, managed.duration)
+        }
+        finalTime = max(0, finalTime)
+        let finalFrame = managed.seekStartFrame + Int64(managed.ring.framesRead)
+        let finalSnapshot = DeckProgress(
+            currentTime: finalTime,
+            duration: duration,
+            bufferedTime: nil,
+            renderedFrame: finalFrame
+        )
+        terminalTime = finalTime
+        terminalFrame = finalFrame
+        detachManagedNow()
+        setScheduleInternal(nil)
+        state = .ended(entryID: entryID)
+        syncClockFrozen(time: finalTime, duration: duration)
+        emit(.progress(finalSnapshot))
+        emit(.stateChanged(state))
+        emit(.ended(entryID: entryID))
+        mixer?.updateTimer()
+    }
+
+    private func failDeck(_ error: PlayerError, entryID: String?) {
+        guard case .failed = state else {
+            let failedID = entryID ?? currentEntry?.id
+            let snapshot = progressSnapshot()
+            managed?.producerTask?.cancel()
+            managed?.producerTask = nil
+            managed?.shouldPlay = false
+            managed?.scheduledStartBusFrame = nil
+            control.setPlaying(false, startBusFrame: 0)
+            setScheduleInternal(nil)
+            terminalTime = currentTime
+            terminalFrame = renderedFrame
+            state = .failed(entryID: failedID, error: error)
+            syncClockFrozen(time: terminalTime, duration: duration)
+            emit(.progress(snapshot))
+            emit(.stateChanged(state))
+            emit(.failed(entryID: failedID, error: error))
+            if !control.consuming {
+                detachManagedNow()
+            }
+            mixer?.updateTimer()
+            return
+        }
+    }
+
+    func failForOutputUnavailable(_ description: String) {
+        guard !released else { return }
+        guard case .failed = state else {
+            let error = PlayerError(
+                code: .audioOutput,
+                message: "Audio output route is unavailable",
+                underlyingDescription: description
+            )
+            failDeck(error, entryID: currentEntry?.id)
+            return
+        }
+    }
+
+    func progressTick() {
+        guard !released else { return }
+        if let managed {
+            if case .playing = state {
+                if !maybeFinishNaturalEnd(managed) {
+                    if control.lastRenderUnderrun,
+                       managed.shouldPlay,
+                       control.consuming {
+                        state = .buffering(entryID: managed.entry.id)
+                        emit(.stateChanged(state))
+                    } else {
+                        emit(.progress(progressSnapshot()))
+                    }
+                }
+            } else if case .buffering(let entryID) = state,
+                      managed.startupReady,
+                      managed.shouldPlay,
+                      control.consuming,
+                      !control.lastRenderUnderrun {
+                state = .playing(entryID: entryID)
+                syncClockAdvancing(time: currentTime, duration: duration)
+                emit(.stateChanged(state))
+            } else if case .paused = state,
+                      !control.consuming,
+                      !managed.pauseSettled {
+                managed.pauseSettled = true
+                syncClockFrozen(time: currentTime, duration: duration)
+                emit(.progress(progressSnapshot()))
+            }
+        }
+        switch state {
+        case .stopped, .failed:
+            if managed != nil, !control.consuming {
+                detachManagedNow()
+                mixer?.updateTimer()
+            }
+        default:
+            break
+        }
+    }
+
+    var needsProgressTimer: Bool {
+        guard !released else { return false }
+        switch state {
+        case .loading, .ready, .buffering, .playing, .paused:
+            return true
+        case .idle, .stopped, .ended, .failed:
+            return managed != nil && control.consuming
+        }
+    }
+
+    private func progressSnapshot() -> DeckProgress {
+        DeckProgress(
+            currentTime: currentTime,
+            duration: duration,
+            bufferedTime: bufferedTime,
+            renderedFrame: renderedFrame
+        )
+    }
+
+    // MARK: - Clock and events
+
+    private func syncClockFrozen(time: TimeInterval, duration: TimeInterval) {
+        writeClockControl(
+            renderedTime: time,
+            duration: duration,
+            isAdvancing: false,
+            playbackRate: 1.0
+        )
+    }
+
+    private func syncClockAdvancing(time: TimeInterval, duration: TimeInterval) {
+        writeClockControl(
+            renderedTime: time,
+            duration: duration,
+            isAdvancing: true,
+            playbackRate: 1.0
+        )
+    }
+
+    private func writeClockControl(
+        renderedTime: TimeInterval,
+        duration: TimeInterval,
+        isAdvancing: Bool,
+        playbackRate: Double
+    ) {
+        let sanitizedTime = renderedTime.isFinite ? max(0, renderedTime) : 0
+        let sanitizedDuration = duration.isFinite ? max(0, duration) : 0
+        let clampedTime: TimeInterval
+        if sanitizedDuration > 0 {
+            clampedTime = min(sanitizedTime, sanitizedDuration)
+        } else {
+            clampedTime = sanitizedTime
+        }
+        let hostTime = mixer?.engine?.currentHostTime() ?? 0
+        DRPlayerClockSetPlaybackRate(control.clockHandle, playbackRate)
+        if isAdvancing {
+            DRPlayerClockSetAdvancingAllowed(control.clockHandle, 1)
+        } else {
+            DRPlayerClockSetAdvancingAllowed(control.clockHandle, 0)
+        }
+        DRPlayerClockPublishControl(
+            control.clockHandle,
+            clampedTime,
+            hostTime,
+            sanitizedDuration,
+            isAdvancing ? playbackRate : 0,
+            isAdvancing ? 1 : 0
+        )
+    }
+
+    private func emit(_ event: DeckEvent) {
+        mixer?.emit(deckID: id, event: event)
+    }
+
+    // MARK: - Mixer lifecycle
+
+    func performRelease() {
+        guard !released else { return }
+        released = true
+        detachManagedNow()
+        setScheduleInternal(nil)
+        control.setPlaying(false, startBusFrame: 0)
+        state = .idle
+        currentEntry = nil
+        duration = 0
+        isSeekable = false
+        terminalTime = 0
+        terminalFrame = 0
+        syncClockFrozen(time: 0, duration: 0)
+    }
+}
+
+private extension DeckState {
+    var isAudibleOrReady: Bool {
+        switch self {
+        case .ready, .playing, .paused, .buffering:
+            return true
+        default:
+            return false
+        }
+    }
+}

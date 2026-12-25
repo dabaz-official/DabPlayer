@@ -161,4 +161,6 @@ double DRPlayerClockOutputLatency(const DRPlayerClock *clock);
 }
 #endif
 
+#include "CDabPlayerMix.h"
+
 #endif /* CDabPlayerRing_h */

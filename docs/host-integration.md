@@ -1,6 +1,6 @@
 # Host Integration Guide
 
-- **Applies to:** DabPlayer v1.1 public API contract
+- **Applies to:** DabPlayer v1.2 additive public API contract
   ([`interface.md`](interface.md), [`CHANGELOG.md`](../CHANGELOG.md))
 - **Audience:** host apps such as DabMusic integrating the Swift package
 
@@ -137,6 +137,37 @@ final class PlaybackController: DabPlayerDelegate {
 - `metadata` currently carries ICY snapshots for sequential streams only.
   Embedded MP3/MP4/FLAC tags, artwork, lyrics, and host now-playing models are
   not parsed or exposed.
+
+## Multi-deck mixing (for DabMix)
+
+The additive `DabMixer` / `DabDeck` surface is for hosts or the separate
+`DabMix` package that need overlapping decks. `DabMixer` owns one shared
+`AVAudioEngine`/mix bus; `makeDeck(id:)` creates independent decks with their
+own `AudioEntry`, producer, PCM ring, state, live `renderedFrame`/`currentTime`,
+`PlayerClock`, gain, and events tagged by `DeckID`.
+
+Typical crossfade scheduling uses the mechanism only, not policy:
+
+1. `prepare(_:)` the incoming deck and wait for `.ready` (silent buffered
+   prewarm at its prepared frame; it consumes no ring frames).
+2. Read `deck.renderedFrame` and `mixer.renderedFrames`; choose a shared bus
+   start frame and compute power-curve breakpoints for your fade as a
+   `DeckGainEnvelope` in absolute deck timeline frames.
+3. `setGainEnvelope(_:)` and `start(atBusFrame:)` on both decks as needed;
+   `start(atBusFrame:)` aligns the first consumed entry frame to the exact
+   mixed-bus sample frame.
+4. Adjust/clear envelopes or scalar `gain` during playback; scalar updates and
+   start/pause/stop use the configured declick ramp, while an explicit envelope
+   active at start is applied sample-exactly so your curve owns the fade.
+5. `stop()` a deck for a click-free declick exit (keeping the deck reusable),
+   or `release()`/`removeDeck(_:)` for immediate teardown and slot reuse.
+
+See [`interface.md`](interface.md#multi-deck-mixer-and-output-bus) for the full
+public declarations, event ordering, gain/envelope semantics, lifecycle, and
+real-time thread-safety rules, and
+[`adr/0003-multi-deck-mixer.md`](adr/0003-multi-deck-mixer.md) for the design
+decision. Crossfade curves, transition policy, beat analysis, and AutoMix
+remain outside DabPlayer.
 
 ## Conditioning the output format
 

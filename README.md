@@ -5,7 +5,7 @@ the path from a remote or local audio resource to decoded PCM and speaker
 output; catalog, metadata, queue policy, persistence, and UI stay in the host
 app.
 
-> **Status:** v1.1 public API contract (see
+> **Status:** v1.2 additive public API contract (see
 > [`CHANGELOG.md`](CHANGELOG.md) and the versioning policy in
 > [`docs/interface.md`](docs/interface.md)). The production package at the
 > repository root implements the single-entry core — local/remote MP3, AAC/M4A,
@@ -19,7 +19,9 @@ app.
 > events, parametric equalizer bands, host-provided `AVAudioUnit` effect
 > nodes, a mixed-output audio frame tap, an audio-clock-driven `PlayerClock`
 > timeline for display-link sampling (rendered and output-latency-compensated
-> audible time), and an iOS `AVAudioSession`
+> audible time), the additive multi-deck `DabMixer`/`DabDeck` shared-engine mix
+> bus with silent prewarm, frame-aligned starts, per-deck clocks/events, and
+> sample-level gain envelopes, and an iOS `AVAudioSession`
 > interruption/route-change coordinator. Known validation and fixture limits
 > are recorded in `docs/phase-1-notes.md`, `docs/phase-2-notes.md`,
 > `docs/phase-3-notes.md`, `docs/flac-support.md`, and the hardware validation
@@ -35,6 +37,8 @@ DabPlayer owns:
 - sample-accurate scheduling, seeking, rate, volume, and loop modes
 - gapless playback, including encoder-delay and padding trimming
 - a linear playback queue with just-in-time next-track preloading
+- a shared-engine multi-deck mix bus with silent prewarm, frame-aligned starts,
+  per-deck state/clocks/errors, and sample-level per-deck gain envelopes
 - a main-actor playback facade with state, progress, and error events
 - a lock-free audio-clock timeline (`PlayerClock`) that hosts can sample at
   display refresh rate for rendered or latency-compensated audible time
@@ -44,8 +48,8 @@ DabPlayer deliberately does not own:
 - History, Continue Playing, or a host's layered queue policy
 - lyrics, artwork, SwiftUI views, or design tokens
 - `MPNowPlayingInfoCenter`, remote commands, or audio-session policy
-- crossfade, beat matching, or AutoMix; those belong to a future `DabMix`
-  module built on top of DabPlayer
+- crossfade curves, transition policy, beat matching, or AutoMix; those belong
+  to the separate `DabMix` module built on the multi-deck mechanism
 
 ## Platform and stack
 
@@ -57,20 +61,27 @@ DabPlayer deliberately does not own:
 ## Architecture at a glance
 
 ```
-AudioSource / resolver
-        |
-        v
-network buffer -> demuxer -> decoder -> PCM ring buffer -> Deck
-                                                             |
-                                                             v
+DabPlayer (single-deck):
+  AudioSource / resolver
+          |
+          v
+  network buffer -> demuxer -> decoder -> PCM ring buffer -> AVAudioEngine
+
+DabMixer (multi-deck, additive):
+  Deck A: resolver -> decoder -> ring -> gains/envelope --\
+  Deck B: resolver -> decoder -> ring -> gains/envelope ---+-> one mix bus
+  Deck N: ...                                              |   (C RT mix)
+                                                           v
                                                   AVAudioEngine + output
 
-                      main-actor DabPlayer facade
-                 transport | queue | state | events
+                      main-actor facades
+             DabPlayer: transport | queue | state | events
+             DabMixer:  decks | mix bus | clocks | gain | events
 ```
 
-- **Deck** is the playback channel abstraction. The first milestone ships one
-  active deck; the same boundary later supports a second deck for `DabMix`.
+- **Deck** is the playback channel abstraction. `DabPlayer` remains the
+  single-deck queue facade; `DabMixer` owns multiple independent `DabDeck`
+  channels sharing one output graph for `DabMix` crossfade scheduling.
 - **Host boundary:** a host app supplies catalog and product state and keeps
   its own queue policy, persistence, lyrics, and Now Playing integration.
 - **Source boundary:** expiring CDN URLs are resolved through a caller-supplied
@@ -120,10 +131,44 @@ anchors and adds no new timer or concurrency hop. `PlayerClock` exposes
 paused/stopped/buffering/loading and underruns freeze the anchor. See
 [`docs/interface.md`](docs/interface.md) for the full state and timing rules.
 
+### Multi-deck mixing for DabMix
+
+`DabMixer` and `DabDeck` provide only the playback/mixing mechanism; crossfade
+curves and transition policy stay in the host/`DabMix`.
+
+```swift
+let mixer = DabMixer(maximumDeckCount: 4)
+let incoming = mixer.makeDeck(id: "b")!
+incoming.prepare(AudioEntry(id: "next", resolver: resolveNext)) // silent, buffered, ready
+// after `.ready`, compute equal-power gains with cos()/sin() breakpoints and
+// publish them before starting at the same mixed-bus frame:
+let startFrame = mixer.renderedFrames + 256
+incoming.setGainEnvelope(DeckGainEnvelope(points: [
+    // These frames are deck timeline frames (from the deck's first entry
+    // frame), not bus frames. Use one/several points from the host's curve.
+    DeckGainPoint(frame: 0, gain: 0),
+    DeckGainPoint(frame: 128, gain: 0.4)
+]))
+incoming.start(atBusFrame: startFrame)
+```
+
+Each deck reports independent `state`, `currentTime`/`renderedFrame`,
+`duration`, `bufferedTime`, `isSeekable`, `gain`, `clock()`, and ordered events
+through `DabMixerDelegate` tagged with `DeckID`. Envelope frames are absolute
+deck timeline frames (`DabDeck.renderedFrame`), while `start(atBusFrame:)`
+uses the mixed-bus frame coordinate (`DabMixer.renderedFrames`). Scalar deck
+gain changes and deck start/pause/stop use a click-free declick ramp (default
+64 frames), and an explicit envelope active at start is applied sample-exactly
+so the host owns the fade curve. All decks share one `AVAudioEngine`; gain and
+envelope evaluation happen per frame in the render callback with no locks,
+allocation, or actor hops. See
+[`docs/interface.md`](docs/interface.md#multi-deck-mixer-and-output-bus) and
+[`docs/adr/0003-multi-deck-mixer.md`](docs/adr/0003-multi-deck-mixer.md).
+
 ## Documents
 
-- [`docs/interface.md`](docs/interface.md) — v1.1 public API contract,
-  behavior, and version policy
+- [`docs/interface.md`](docs/interface.md) — v1.2 public API contract,
+  behavior, lifecycle/thread-safety rules, and version policy
 - [`docs/host-integration.md`](docs/host-integration.md) — host setup,
   transport/event handling, and ownership boundaries
 - [`CHANGELOG.md`](CHANGELOG.md) — public API and release history
@@ -149,6 +194,9 @@ paused/stopped/buffering/loading and underruns freeze the anchor. See
 - [`docs/adr/0002-defer-ogg-vorbis.md`](docs/adr/0002-defer-ogg-vorbis.md) —
   architecture decision: defer Ogg Vorbis support pending a concrete
   requirement or verified codec path
+- [`docs/adr/0003-multi-deck-mixer.md`](docs/adr/0003-multi-deck-mixer.md) —
+  architecture decision: additive shared-engine multi-deck mixer and
+  sample-level gain envelopes
 - [`docs/design-review-risks.md`](docs/design-review-risks.md) — risks and
   clarifications to settle during Phase 0
 - [`AGENTS.md`](AGENTS.md) — project contract, pins, commands, and gates
@@ -186,8 +234,11 @@ device and is not part of the CI suite:
 3. **Effects and system integration** — EQ/custom audio nodes, frame taps,
    interruption and route-change helpers (host owns audio-session policy);
    AirPlay 2 renderer evaluation.
-4. **DabMix** — separate package: dual-deck crossfade, transition policy, and
-   later beat-aware AutoMix research.
+4. **Multi-deck mechanism & DabMix** — `DabPlayer` now provides the additive
+   shared-engine `DabMixer`/`DabDeck` bus, silent prewarm, frame-aligned
+   starts, per-deck clocks/events, and sample-level gain envelopes. The
+   separate `DabMix` package builds dual-deck crossfade curves, transition
+   policy, and later beat-aware AutoMix research on top of it.
 
 FLAC is decoded through the system AudioToolbox decoder with a bounded
 byte-range seek planner for fixed-block streams. Ogg Vorbis is deferred per

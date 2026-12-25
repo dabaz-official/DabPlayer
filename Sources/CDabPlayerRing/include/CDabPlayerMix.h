@@ -1,0 +1,99 @@
+#ifndef CDabPlayerMix_h
+#define CDabPlayerMix_h
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "CDabPlayerRing.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/// Multi-deck mixer state. One render callback mixes every registered deck
+/// into a single stereo bus with per-frame, per-deck gain evaluation. All
+/// functions called from the render thread are lock-free and allocation-free.
+typedef struct DRMixBus DRMixBus;
+typedef struct DRMixDeck DRMixDeck;
+typedef struct DRMixTimeline DRMixTimeline;
+typedef struct DRGainSchedule DRGainSchedule;
+
+typedef struct {
+    int64_t frame;
+    float gain;
+} DRGainPoint;
+
+DRMixBus *DRMixBusCreate(int maximumDecks);
+void DRMixBusDestroy(DRMixBus *bus);
+void DRMixBusSetDeck(DRMixBus *bus, int slot, DRMixDeck *deck);
+
+/// Mixes all active decks into planar stereo output buffers owned by the
+/// caller. The buffers are overwritten (cleared first). `hostTime` is in the
+/// same monotonic seconds domain as mach_absolute_time/CACurrentMediaTime.
+void DRMixBusRender(
+    DRMixBus *bus,
+    float *left,
+    float *right,
+    size_t frameCount,
+    double hostTime,
+    double sampleRate
+);
+
+void DRMixBusSetMasterGain(DRMixBus *bus, float gain);
+void DRMixBusSetDeclickFrames(DRMixBus *bus, uint32_t frames);
+
+uint64_t DRMixBusFramesRendered(const DRMixBus *bus);
+/// Incremented at the start of every render callback. Used by the owner to
+/// safely retire replaced timeline and gain-schedule allocations.
+uint64_t DRMixBusRenderGeneration(const DRMixBus *bus);
+int DRMixBusLastRenderUnderrun(const DRMixBus *bus);
+
+DRMixTimeline *DRMixTimelineCreate(DRPCMRingBuffer *ring, int64_t baseFrame);
+void DRMixTimelineDestroy(DRMixTimeline *timeline);
+
+DRGainSchedule *DRGainScheduleCreate(size_t pointCount);
+void DRGainScheduleSetPoint(
+    DRGainSchedule *schedule,
+    size_t index,
+    int64_t frame,
+    float gain
+);
+void DRGainScheduleDestroy(DRGainSchedule *schedule);
+
+DRMixDeck *DRMixDeckCreate(double sampleRate);
+void DRMixDeckDestroy(DRMixDeck *deck);
+DRPlayerClock *DRMixDeckClock(const DRMixDeck *deck);
+
+/// Swaps the active timeline and hard-resets render-side transport state
+/// (immediate silence; use for load/seek/release). Returns the previous
+/// timeline pointer so the owner can retire it safely.
+DRMixTimeline *DRMixDeckReplaceTimelineAndReset(
+    DRMixDeck *deck,
+    DRMixTimeline *timeline
+);
+
+/// Requests playback. `startBusFrame` is the absolute mixed-bus output frame
+/// at which the deck starts consuming from its ring (use the current bus frame
+/// for immediate start).
+void DRMixDeckSetPlayingRequest(
+    DRMixDeck *deck,
+    int playing,
+    int64_t startBusFrame
+);
+
+void DRMixDeckSetScalarGain(DRMixDeck *deck, float gain);
+/// Publishes an immutable gain schedule (or NULL for scalar gain). Returns the
+/// previous schedule pointer for safe retirement by the owner.
+DRGainSchedule *DRMixDeckSetSchedule(DRMixDeck *deck, DRGainSchedule *schedule);
+void DRMixDeckSetDeclickFrames(DRMixDeck *deck, uint32_t frames);
+
+int DRMixDeckNaturalEnded(const DRMixDeck *deck);
+int DRMixDeckConsuming(const DRMixDeck *deck);
+int DRMixDeckLastRenderUnderrun(const DRMixDeck *deck);
+uint64_t DRMixDeckResetGeneration(const DRMixDeck *deck);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* CDabPlayerMix_h */

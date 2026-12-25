@@ -5,10 +5,37 @@ this file. Versions follow the semantic-versioning policy in
 [`docs/interface.md`](docs/interface.md); a package release is identified by
 its git tag.
 
-## Unreleased
+## 1.2.0 - 2026-12-25
 
 ### Added
 
+- Additive multi-deck output-mix API (`DabMixer`, `DabDeck`,
+  `DabMixerDelegate`, `DeckID`, `DeckState`, `DeckProgress`, `DeckEvent`,
+  `DeckGainPoint`, `DeckGainEnvelope`). Decks created from one mixer share a
+  single `AVAudioEngine`/`AVAudioSourceNode` stereo mix bus; each deck owns its
+  entry resolver/producer, PCM ring, live state/position (`renderedFrame`,
+  `currentTime`, `bufferedTime`, `duration`, `isSeekable`), independent
+  `PlayerClock` timeline, gain, and error isolation. Existing `DabPlayer`
+  single-deck APIs and behavior are unchanged.
+- Silent prewarm and frame-aligned starts: `prepare`/`load` (including
+  `from:` time or `fromFrame:`) decode into the deck ring without consuming or
+  emitting audio and settle at `.ready`; `start(atBusFrame:)` / `start(atBusTime:)`
+  begin consuming from the deck's first entry frame at an exact mixed-bus
+  output frame (multiple decks can start on the same sample frame). Pause,
+  resume, seek, stop, unload, release, and slot reuse are independent per deck;
+  a per-deck failure does not stop other audible decks.
+- Per-deck sample-level gain envelopes (`DeckGainEnvelope` breakpoints in
+  absolute deck timeline frames, linearly interpolated per output frame in the
+  render callback) plus scalar deck `gain` and master `DabMixer.volume`.
+  Automatic configurable `declickFrameCount` ramps (default 64 frames) make
+  scalar deck gain, master volume, and deck start/pause/stop changes click-free
+  without main-thread timers; explicit envelopes active at start are applied
+  sample-exactly.
+  `setGainEnvelope(nil)` and scalar `gain` clear automation.
+- Per-deck ordered main-actor events carry the emitting `DeckID` and include
+  state changes, entry changes, progress snapshots, explicit `ended` and
+  `failed` events, and metadata. Mixed-bus `clock()`, `renderedFrames`,
+  `lastRenderUnderrun`, and `audioTap` expose the shared output bus.
 - `PlayerClock` and `DabPlayer.clock()`, `renderedTime(atHostTime:)`, and
   `audibleTime(atHostTime:)`: a lock-free, allocation-free pull API for
   sampling the playback timeline at host display refresh rate. Render
@@ -20,6 +47,24 @@ its git tag.
   safety offset + stream latency (macOS), and is zero in manual rendering.
   Existing `currentTime`, `PlayerProgress`, and 125 ms progress events are
   unchanged.
+- Manual-rendering sample-level deck-mixer tests covering silent prewarm,
+  same-frame dual-deck start and exact mixing, per-frame power-curve envelope
+  and breakpoint interpolation, fade/stop isolation, scalar gain declick ramps,
+  pause/seek/stop isolation, failure isolation/events, natural-end events, bus
+  clock/tap, master volume, offset prewarm, and release/slot reuse. The C mix
+  callback is lock-free and allocation-free; replaced timelines/schedules are
+  published atomically and retired after a render-generation grace period.
+- Architecture decision [`docs/adr/0003-multi-deck-mixer.md`](docs/adr/0003-multi-deck-mixer.md)
+  records the shared-engine mixer and gain-envelope design; `docs/interface.md`
+  and `README.md` document the public surface, lifecycle, and thread-safety
+  rules.
+
+### Verification baseline
+
+- Local suite: 117 tests (108 hardware-independent tests plus 9 opt-in macOS
+  hardware real-time tests skipped by default); new `DeckMixerTests` also pass
+  under ThreadSanitizer; `./Scripts/verify.sh` covers build, test, TSan, and
+  generic iOS Simulator compile.
 
 ## 1.1.0 - 2026-12-19
 

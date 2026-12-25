@@ -1,15 +1,17 @@
 # DabPlayer Interface Contract
 
-> **Status:** v1.1 public API contract plus the additive `PlayerClock`
-> timeline (see [`CHANGELOG.md`](../CHANGELOG.md)). The single-entry core,
-> preloaded gapless linear queue transitions, bounded byte-range MP3 seek
-> (CBR/VBR, matching-rate and resampled output), sequential ICY HTTP streaming
-> with metadata events, FLAC decoding/playback and bounded fixed-block seek,
+> **Status:** v1.2 additive public API contract (see
+> [`CHANGELOG.md`](../CHANGELOG.md)). The single-entry core, preloaded gapless
+> linear queue transitions, bounded byte-range MP3 seek (CBR/VBR,
+> matching-rate and resampled output), sequential ICY HTTP streaming with
+> metadata events, FLAC decoding/playback and bounded fixed-block seek,
 > built-in parametric equalizer, custom effect units, mixed-output audio tap,
-> the audio-clock-driven `PlayerClock` timeline, and iOS
-> interruption/route-change coordinator are implemented. Public Swift
+> the audio-clock-driven `PlayerClock` timeline, the additive multi-deck
+> `DabMixer` / `DabDeck` output-mix API with per-frame gain envelopes, and the
+> iOS interruption/route-change coordinator are implemented. Public Swift
 > spelling and defaults are covered by the versioning policy below; host setup
-> is illustrated in [`host-integration.md`](host-integration.md).
+> is illustrated in [`host-integration.md`](host-integration.md). The existing
+> single-deck `DabPlayer` public API and behavior are unchanged.
 
 ## Design rules
 
@@ -21,6 +23,11 @@
   an actor.
 - Stale async completions are discarded by generation token after skip, stop,
   queue replacement, or a newer seek.
+- Multi-deck mixing uses one shared `AVAudioEngine` and one stereo mix bus.
+  Each deck owns its PCM ring, background producer, gain state, and audio
+  clock; the render callback mixes all active decks without locks,
+  allocations, or actor/task hops. Crossfade curves and AutoMix policy are not
+  part of the library.
 
 ## Core types
 
@@ -282,6 +289,315 @@ extension DabPlayer {
   divided by its nominal sample rate. It refreshes when the engine starts, on
   `AVAudioEngineConfigurationChange`, on iOS route changes, and periodically
   (throttled to roughly once per second while active).
+
+## Multi-deck mixer and output bus
+
+The additive `DabMixer` / `DabDeck` surface provides the multi-deck mechanism
+for a host or `DabMix` to schedule crossfades. It does not contain crossfade
+curves, transition policy, beat analysis, or AutoMix, and it does not alter
+`DabPlayer` or its linear queue.
+
+```swift
+public struct DeckID: Hashable, Sendable, ExpressibleByStringLiteral,
+                      CustomStringConvertible {
+    public let rawValue: String
+    public init(_ rawValue: String)
+    public init(stringLiteral value: String)
+}
+
+public enum DeckState: Sendable, Equatable {
+    case idle
+    case loading(entryID: String)
+    case ready(entryID: String)       // buffered, decoded, silent at prepared frame
+    case buffering(entryID: String)
+    case playing(entryID: String)
+    case paused(entryID: String)
+    case stopped
+    case ended(entryID: String)       // natural end
+    case failed(entryID: String?, error: PlayerError)
+}
+
+public struct DeckProgress: Sendable, Equatable {
+    public var currentTime: TimeInterval
+    public var duration: TimeInterval
+    public var bufferedTime: TimeInterval?
+    public var renderedFrame: Int64
+}
+
+public enum DeckEvent: Sendable {
+    case stateChanged(DeckState)
+    case currentEntryChanged(entryID: String?)
+    case progress(DeckProgress)
+    case ended(entryID: String)
+    case failed(entryID: String?, error: PlayerError)
+    case metadata([String: String])
+}
+
+public struct DeckGainPoint: Sendable, Equatable {
+    public var frame: Int64             // absolute deck timeline frame
+    public var gain: Float              // clamped 0...1; non-finite -> 0
+    public init(frame: Int64, gain: Float)
+}
+
+public struct DeckGainEnvelope: Sendable, Equatable {
+    public let points: [DeckGainPoint]  // normalized ascending frames
+    public init(points: [DeckGainPoint])
+}
+
+@MainActor
+public protocol DabMixerDelegate: AnyObject {
+    func dabMixer(_ mixer: DabMixer, deckID: DeckID, didEmit event: DeckEvent)
+}
+
+@MainActor
+public final class DabMixer {
+    public init(
+        configuration: DabPlayerConfiguration = .init(),
+        maximumDeckCount: Int = 4,
+        declickFrameCount: Int = 64
+    )
+    public let configuration: DabPlayerConfiguration
+    public let sampleRate: Double
+    public let maximumDeckCount: Int
+    public let declickFrameCount: Int
+    public weak var delegate: (any DabMixerDelegate)?
+
+    public var volume: Float             // master mixed-bus gain 0...1
+    public var audioTap: AudioFrameTap?  // mixed output tap
+    public var renderedFrames: Int64     // mixed-bus frames rendered so far
+    public var lastRenderUnderrun: Bool
+
+    public func clock() -> PlayerClock?  // mixed-bus clock, duration == 0
+    public func renderedTime(atHostTime hostTime: TimeInterval) -> TimeInterval?
+    public func audibleTime(atHostTime hostTime: TimeInterval) -> TimeInterval?
+
+    @discardableResult
+    public func makeDeck(id: DeckID) -> DabDeck?
+    public func deck(_ id: DeckID) -> DabDeck?
+    public var decks: [DabDeck] { get }
+    public func removeDeck(_ id: DeckID)
+}
+
+@MainActor
+public final class DabDeck {
+    public let id: DeckID
+    public private(set) var state: DeckState
+    public private(set) var currentEntry: AudioEntry?
+    public var entry: AudioEntry? { get }
+    public var entryID: String? { get }
+    public private(set) var duration: TimeInterval
+    public private(set) var isSeekable: Bool
+    public var gain: Float               // scalar deck gain 0...1
+    public private(set) var gainEnvelope: DeckGainEnvelope?
+    public var lastRenderUnderrun: Bool { get }
+
+    public var currentTime: TimeInterval { get }
+    public var renderedTime: TimeInterval { get }  // alias of currentTime
+    public var renderedFrame: Int64 { get }        // absolute entry frame
+    public var bufferedTime: TimeInterval? { get }
+
+    public func clock() -> PlayerClock?
+    public func renderedTime(atHostTime hostTime: TimeInterval) -> TimeInterval?
+    public func audibleTime(atHostTime hostTime: TimeInterval) -> TimeInterval?
+
+    public func prepare(_ entry: AudioEntry, from time: TimeInterval = 0)
+    public func prepare(_ entry: AudioEntry, fromFrame frame: Int64)
+    public func load(_ entry: AudioEntry, from time: TimeInterval = 0)
+    public func play(_ entry: AudioEntry, from time: TimeInterval = 0)
+
+    public func start()
+    public func start(atBusFrame frame: Int64)
+    public func start(atBusTime time: TimeInterval)
+    public func resume()
+    public func pause()
+    public func stop()
+    public func unload()
+    public func release()
+    public func seek(to time: TimeInterval)
+    public func setGainEnvelope(_ envelope: DeckGainEnvelope?)
+}
+```
+
+### Mixing and deck lifecycle
+
+- **One shared output graph:** every deck made from a `DabMixer` shares its
+  single `AVAudioEngine`, source node, main mixer, and stereo output bus. All
+  active decks are summed by the C mix callback; there is no per-deck engine.
+  `maximumDeckCount` bounds simultaneous active decks (default 4; slots freed
+  by `release()` or `removeDeck(_:)` can be reused). `makeDeck` returns nil on
+  duplicate active id or when all slots are in use.
+- **Independent decks:** each deck has its own `AudioEntry`, resolver/byte
+  source, decode producer, PCM ring, clock, state, progress, gain, and errors.
+  Starting, pausing, seeking, stopping, failing, or releasing one deck does not
+  pause, stop, or reset other decks on the bus. A held deck reference whose
+  `release()`/`removeDeck(_:)` was called becomes inert.
+- **Silent prewarm:** `prepare(_:from:)` / `load(_:from:)` / `prepare(_:fromFrame:)`
+  load, open, and decode into the deck's ring while the deck is not consuming.
+  `DeckState.loading` settles at `.ready` once the startup threshold is
+  buffered; the engine may already be running and emitting zeros, but the
+  prepared deck consumes zero ring frames and contributes no audible output.
+  There is no play-then-pause step. `renderedFrame` stays at the prepared
+  offset (zero for `from: 0`) until `start()` consumes frames.
+- **Frame/time starts:** `start(atBusFrame:)` schedules the deck to begin
+  consuming its ring at that absolute mixed-bus output frame (read
+  `DabMixer.renderedFrames` for the current bus coordinate); frames before the
+  boundary stay silent and the deck's first consumed entry frame appears at
+  exactly that bus frame, even inside a render buffer. Multiple decks starting
+  at the same bus frame begin on that same sample. `start(atBusTime:)` converts
+  seconds to a bus frame. `start()`/`resume()` start immediately at the next
+  bus frame. `prepare(_:from:)`/`prepare(_:fromFrame:)` select the initial
+  entry position while silent. Calling `start()`/`play(_:from:)` while still
+  loading queues playback for readiness.
+- **Stop, pause, unload, release:** `pause()` stops consuming and preserves the
+  position; `resume()`/`start()` continue from that frame. `stop()` cancels the
+  producer, fades out over the declick window when audible, clears the entry,
+  and leaves `.stopped` reusable by `prepare`. `unload()` immediately detaches
+  the current ring/entry and returns to `.idle`; `release()`/`removeDeck(_:)`
+  immediately detach the deck and free its mixer slot. `unload` and `release`
+  are hard teardown (no declick tail); fade/stop first when a click-free exit
+  is required. `prepare` replaces any previous entry and clears the previous
+  gain envelope (scalar `gain` persists); replacing an audible entry is also a
+  hard transition.
+- **Seek:** `seek(to:)` clamps to `0...duration`, is a no-op unless the active
+  entry is seekable with known duration, and preserves `.playing`, `.paused`,
+  or `.ready` intent through `.buffering`. The new ring is built at the seek
+  frame while other decks keep rendering; stale producer events are ignored
+  by generation token. A playing deck resumes at the new frame on readiness.
+- **Failure isolation:** a deck's resolver/network/decode/invalid-source
+  failure is terminal only for that deck (`.failed(entryID:error:)` plus a
+  `.failed` event); other decks keep rendering and the shared engine keeps
+  running. An output-route/engine failure is necessarily bus-wide and fails the
+  active decks with `PlayerError.Code.audioOutput`.
+
+### Per-deck gain and envelopes
+
+- **Gain model:** `DabDeck.gain` is an independent scalar `0...1` (non-finite
+  values become 1) for that deck. `DabMixer.volume` is the master gain `0...1`
+  applied to every sample of the mixed bus after summing decks; it also
+  preserves player-level volume control and is what the output tap observes.
+  Master-volume changes ramp over the same `declickFrameCount` window inside
+  the render callback (immediate when `declickFrameCount == 0`).
+  `AVAudioEngine`'s main-mixer volume is left at unity because the mix
+  callback owns master gain.
+- **Scalar updates are declicked:** changing `gain`, starting a deck with a
+  scalar gain, pausing, and stopping ramp over `declickFrameCount` frames
+  (default 64; `0` disables automatic ramps for exact sample tests). A start
+  ramp's first frame uses `1/N` of target so the very first frame is nonzero
+  when target is nonzero. A stop/pause fade consumes at most `N` tail frames
+  while falling to zero, then stops consuming. Deck start/stop/gain changes
+  therefore do not step discontinuously or drop host frames: ramps are
+  evaluated inside the render callback, never on a main-thread timer.
+- **Arbitrary envelopes:** `setGainEnvelope(_:)` publishes an immutable
+  `DeckGainEnvelope` breakpoint list. Point frames are absolute deck timeline
+  frames on the entry coordinate (the same coordinate as `renderedFrame`;
+  seek offsets are included). Between adjacent breakpoints the render callback
+  linearly interpolates gain for every output frame; before the first point
+  scalar `gain` applies, and after the last point the last gain is held.
+  Duplicate frames keep the last supplied point; empty/nil clears automation.
+  A host can express arbitrary power curves by computing `cos`/`sin` values
+  with dense breakpoints (for example every few frames or one per frame); no
+  crossfade curve is built into DabPlayer. Envelopes may be set while loading
+  or ready and take effect on start; `prepare` clears a previous envelope and
+  `gain = ...` clears automation to the new scalar.
+- **Click-free composition:** an envelope already active at the deck's start
+  frame (first point at or before that frame) is applied exactly from frame
+  zero, with no extra hidden ramp, so hosts own fade-in curves; starting such
+  an envelope at gain zero avoids pop. An envelope that begins later or
+  replaces another schedule is applied at its frame; if its first value jumps
+  from the current applied gain, the declick window smooths that discontinuity
+  over `declickFrameCount` frames, while a continuous envelope remains
+  sample-exact. `setGainEnvelope(nil)` similarly declicks back to scalar gain.
+- The bus render callback loads scalar/schedule pointers atomically once per
+  deck per callback and evaluates gain per frame; it performs no locks,
+  allocation, or concurrency hops.
+
+### Deck state, timing, clocks, and events
+
+- **Live frame reads:** `DabDeck.currentTime`/`renderedTime`/`renderedFrame`
+  derive from the active ring's lock-free read count plus the seek base, so a
+  host can inspect frame position between renders without waiting for the
+  125 ms progress tick. `bufferedTime` is the absolute buffered position on the
+  same timeline (nil when unknown/not applicable). `duration` and `isSeekable`
+  update when the container opens. Terminal `.stopped`/`.idle` report zero;
+  `.ended`/`.failed` retain their final position and entry info.
+- **Per-deck clock:** each deck owns a lock-free `DRPlayerClock` published by
+  the same render callback as the single-deck engine, using the same
+  `PlayerClock` fields/`mach_absolute_time` host-time domain.
+  `DabDeck.clock()` returns `renderedTime`, `referenceHostTime`, `duration`,
+  `playbackRate`, `outputLatency`, `isAdvancing`; `renderedTime(atHostTime:)`
+  and `audibleTime(atHostTime:)` mirror `DabPlayer`'s methods. Manual rendering
+  reports zero output latency; realtime refreshes the shared output latency
+  and applies it to every deck clock. A deck clock freezes when not advancing,
+  including ready/paused/stopped/ended/failed and render underruns; a deck
+  scheduled with `start(atBusFrame:)` stays frozen at its base until the
+  render callback reaches that bus frame and starts consuming.
+- **Bus clock:** `DabMixer.clock()` is a `PlayerClock` for the mixed output
+  bus. Its timeline starts at zero when the mixer is created, advances by the
+  rendered output frame count (`DabMixer.renderedFrames / sampleRate`) at rate
+  `1.0` while the shared engine is rendering (including silent buffers), has
+  unknown duration `0`, and freezes with `isAdvancing == false` when the engine
+  is stopped. It uses the same host-time domain and output-latency compensation
+  as deck clocks. The master `audioTap` exposes the mixed stereo PCM output.
+- **Events:** `DabMixerDelegate.dabMixer(_:deckID:didEmit:)` delivers ordered
+  events on the main actor with the emitting `DeckID`:
+  `stateChanged` for every `DeckState` transition (`loading` -> `ready` ->
+  `playing`/`paused`/`buffering`, `ended`/`failed`, `stopped`/`idle` on
+  control), `currentEntryChanged` when a deck loads/replaces or clears its
+  entry, `progress` throttled near 8 Hz while playing plus final snapshots on
+  prepare settle, pause, stop, seek settle, end, and failure, explicit `ended`
+  once on natural end (after state becomes `.ended`), explicit `failed` once on
+  terminal per-deck failure (after state becomes `.failed`), and `metadata`
+  for ICY snapshots when the deck is ready/playing/paused/buffering. Status
+  events and progress remain main-actor ordered per mixer.
+- **Natural end:** when a deck's producer is finished and its ring is fully
+  consumed (or the render callback marks source end), the deck emits a final
+  progress snapshot, enters `.ended(entryID:)`, freezes its clock at the final
+  timeline position, emits `.stateChanged(.ended)` and `.ended(entryID:)`, and
+  releases its ring/timeline. Other decks are unaffected.
+
+### Lifecycle and thread-safety rules
+
+- **Isolation:** `DabMixer`, `DabDeck`, and `DabMixerDelegate` are
+  `@MainActor`. Transport/control calls are synchronous requests from the main
+  actor; `DeckID`, `DeckState`, `DeckProgress`, `DeckEvent`, `DeckGainPoint`,
+  and `DeckGainEnvelope` are `Sendable` value types. Producer resolution and
+  decoding run on detached background tasks per deck; `PlaybackProducer`
+  reports through main-actor events keyed by a per-deck generation token.
+- **Render thread:** the `AVAudioSourceNode` pull block calls only the C mix
+  function (`DRMixBusRender`) and the lock-free clock publish function. The C
+  path takes no locks, allocates nothing, uses fixed stack scratch buffers,
+  reads PCM only through SPSC rings with atomic release/acquire indices, reads
+  immutable timeline/schedule pointers atomically, updates render-local gain
+  state only on the render thread, and writes atomic counters/clock anchors.
+  It never hops to an actor, task, queue, or dispatch call.
+- **Publication and retirement:** the main actor builds immutable C timelines
+  (ring + base frame) and gain schedules, swaps them into the deck control with
+  release/acquire atomics, and records the previous allocation with the
+  current render generation. The render callback increments that generation at
+  the start of every render call. Retired allocations are destroyed only after
+  the generation advances past the retirement tag (plus mixer/engine stop for
+  teardown), so a callback that already loaded an old pointer can finish
+  safely. Deck control blocks and clocks are retained for the mixer lifetime;
+  a released slot is cleared atomically before reuse so no pointer is freed
+  under a render callback. Timeline handles retain their Swift PCM ring wrapper
+  for the same grace period.
+- **Engine ownership:** the mixer owns its engine and stops it before
+  releasing retired timelines/schedules/controls on deinit. `DabPlayer` and
+  `DabMixer` each own separate engines if both are instantiated; multiple
+  decks share only within their own mixer. On iOS, configure the shared
+  `AVAudioSession` before creating the mixer, as with `DabPlayer`.
+- **Reserved controls:** `DabDeck.prepare`/`seek`/`unload`/`release` publish a
+  hard transport reset; use `stop()` (or an envelope fade to zero) first when
+  a click-free transition is required. `gain` updates and start/pause/stop
+  transitions are declicked as documented above. ICY metadata for a loading
+  deck is buffered (bounded) until it becomes ready.
+
+Known limits of this additive surface: stereo output only; no per-deck
+time-pitch/rate, equalizer, or custom `AVAudioUnit` chains on `DabMixer` (use
+the single-deck `DabPlayer` effects surface or add them in a future ADR);
+output-route failure is bus-wide; manual-rendering and local-fixture tests are
+the contract tests, while live-device route validation for the mix graph
+remains a hardware validation item like the single-deck engine.
 
 ## Queue and auto-advance
 
@@ -549,9 +865,12 @@ The integration sequence and a minimal Swift example are in
 - **Stable surface:** `DabPlayer`, `DabPlayerDelegate`, `AudioEntry`,
   `AudioSource`, `ResolveReason`, `LoopMode`, `PlayerState`, `PlayerEvent`,
   `PlayerProgress`, `PlayerClock`, `PlayerError`, `EqualizerBand`,
-  `AudioFrameTap`, `RetryPolicy`, `DabPlayerConfiguration`, and the iOS-only
-  `DabAudioSessionCoordinator`, including their public members. Internal
-  targets, `Spike/`, tests, and validation notes are not public API.
+  `AudioFrameTap`, `RetryPolicy`, `DabPlayerConfiguration`, the additive
+  multi-deck surface `DabMixer`, `DabDeck`, `DabMixerDelegate`, `DeckID`,
+  `DeckState`, `DeckProgress`, `DeckEvent`, `DeckGainPoint`,
+  `DeckGainEnvelope`, and the iOS-only `DabAudioSessionCoordinator`, including
+  their public members. Internal targets, `Spike/`, tests, and validation
+  notes are not public API.
 - **Version policy:** semantic versioning for SwiftPM source compatibility.
   A major version is required to remove or rename public API or to change
   documented playback, timing, queue, seek, or trimming semantics. Additive
@@ -566,6 +885,12 @@ The integration sequence and a minimal Swift example are in
   `renderedTime(atHostTime:)` / `audibleTime(atHostTime:)` methods add a
   pull-based audio-clock surface without changing existing `currentTime`,
   `PlayerProgress`, or timing semantics, so it is a minor additive change.
+- **v1.2 additive multi-deck mixer:** `DabMixer`, `DabDeck`,
+  `DabMixerDelegate`, `DeckID`, `DeckState`, `DeckProgress`, `DeckEvent`,
+  `DeckGainPoint`, and `DeckGainEnvelope` add a shared-engine multi-deck
+  mixing surface and per-frame gain envelopes without changing any existing
+  `DabPlayer` public member or single-deck behavior. Because it is additive
+  with existing defaults intact, it is a minor (1.2.0) release.
 - **v1.0 scope:** MP3 (MPEG Layer III), AAC/M4A, and native FLAC through
   AudioToolbox; local files and fixed-length HTTP Range remote sources;
   sequential ICY streams with metadata snapshots; preloaded gapless linear
@@ -577,8 +902,10 @@ The integration sequence and a minimal Swift example are in
 - **Non-goals / host-owned:** Ogg Vorbis (deferred per ADR 0002),
   AirPlay 2 protocol or route implementation, custom multichannel/spatial
   rendering, embedded tag/artwork/lyrics/Now Playing, audio-session policy and
-  route-picker UI, crossfade/beat-aware AutoMix/second deck, and
-  persistence/history. Known validation and fixture limits in
+  route-picker UI, crossfade curves/transition policy/beat-aware AutoMix, and
+  persistence/history. The multi-deck mechanism is in DabPlayer; the
+  crossfade/AutoMix policy layer belongs to `DabMix` on top of it. Known
+  validation and fixture limits in
   [`flac-support.md`](flac-support.md),
   [`mp3-compatibility-notes.md`](mp3-compatibility-notes.md), and the hardware
   validation reports remain documented constraints rather than v1.0 API
