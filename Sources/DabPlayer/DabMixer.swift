@@ -78,6 +78,7 @@ public final class DabMixer {
     private var progressTask: Task<Void, Never>?
     private var retiredTimelines: [(handle: DeckTimelineHandle, generation: UInt64)] = []
     private var retiredSchedules: [(handle: GainScheduleHandle, generation: UInt64)] = []
+    private var retiredRateSchedules: [(handle: RateScheduleHandle, generation: UInt64)] = []
 
     /// Creates a mixer with the given configuration, rendering mode, and deck
     /// limits.
@@ -142,6 +143,7 @@ public final class DabMixer {
         engine?.stop()
         retiredTimelines.removeAll()
         retiredSchedules.removeAll()
+        retiredRateSchedules.removeAll()
         deckStorage.removeAll()
         deckOrder.removeAll()
         slots.removeAll()
@@ -233,8 +235,20 @@ public final class DabMixer {
         }
         do {
             try engine.startIfNeeded()
-            let rendered = try engine.renderOffline(maxFrames: frames)
-            return DabMixerRenderedFrames(left: rendered.left, right: rendered.right)
+            var left: [Float] = []
+            var right: [Float] = []
+            left.reserveCapacity(frames)
+            right.reserveCapacity(frames)
+            var remaining = frames
+            while remaining > 0 {
+                let chunk = min(remaining, 4_096)
+                let rendered = try engine.renderOffline(maxFrames: chunk)
+                guard rendered.frameCount > 0 else { break }
+                left.append(contentsOf: rendered.left)
+                right.append(contentsOf: rendered.right)
+                remaining -= rendered.frameCount
+            }
+            return DabMixerRenderedFrames(left: left, right: right)
         } catch let error as MixPlaybackEngineError {
             throw DabMixerRenderingError(message: error.description)
         } catch {
@@ -332,12 +346,21 @@ public final class DabMixer {
         purgeRetired()
     }
 
+    func retireRateSchedule(_ handle: RateScheduleHandle) {
+        let generation = engine?.renderGeneration ?? 0
+        retiredRateSchedules.append((handle, generation))
+        purgeRetired()
+    }
+
     private func purgeRetired() {
         let generation = engine?.renderGeneration ?? 0
         retiredTimelines.removeAll { entry in
             generation > entry.generation
         }
         retiredSchedules.removeAll { entry in
+            generation > entry.generation
+        }
+        retiredRateSchedules.removeAll { entry in
             generation > entry.generation
         }
     }

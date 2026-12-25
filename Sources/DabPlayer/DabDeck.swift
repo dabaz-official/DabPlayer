@@ -95,6 +95,28 @@ public final class DabDeck {
     }
     /// Currently scheduled gain envelope, or nil when scalar gain applies.
     public private(set) var gainEnvelope: DeckGainEnvelope?
+
+    /// Scalar pitch-preserving playback rate for this deck, default `1.0`.
+    ///
+    /// Values are clamped to `DeckPlaybackRateRange.minimum...maximum`
+    /// (`0.25...4.0`); non-finite values become `1.0`. Setting this property
+    /// clears any scheduled `playbackRateSteps` and applies the scalar rate to
+    /// subsequent rendered frames. A value of `1.0` uses the exact direct PCM
+    /// path when no non-unit rate has been engaged for the current entry.
+    public var playbackRate: Float {
+        get { playbackRateStorage }
+        set {
+            guard !released else { return }
+            let clamped = DeckPlaybackRateRange.clamp(newValue)
+            playbackRateStorage = clamped
+            clearRateScheduleInternal()
+            control.setPlaybackRate(clamped)
+        }
+    }
+
+    /// Scheduled bus-frame playback-rate steps in ascending bus-frame order.
+    /// Empty when only scalar `playbackRate` applies.
+    public private(set) var playbackRateSteps: [DeckPlaybackRatePoint] = []
     /// Whether the most recent render buffer for this deck had missing data.
     public var lastRenderUnderrun: Bool {
         control.lastRenderUnderrun
@@ -111,7 +133,8 @@ public final class DabDeck {
             return terminalTime
         default:
             guard let managed else { return 0 }
-            var position = managed.seekBaseTime + Double(managed.ring.framesRead) / sampleRate
+            let mediaFrames = control.mediaPositionFrames
+            var position = managed.seekBaseTime + mediaFrames / sampleRate
             if managed.duration > 0 {
                 position = min(position, managed.duration)
             }
@@ -134,7 +157,8 @@ public final class DabDeck {
             return terminalFrame
         default:
             guard let managed else { return 0 }
-            let frame = managed.seekStartFrame + Int64(managed.ring.framesRead)
+            let mediaFrames = max(0, control.mediaPositionFrames)
+            let frame = managed.seekStartFrame + Int64(mediaFrames.rounded(.down))
             if managed.duration > 0 {
                 let maximum = Int64((managed.duration * sampleRate).rounded())
                 return min(max(0, frame), maximum)
@@ -191,8 +215,10 @@ public final class DabDeck {
     private weak var mixer: DabMixer?
     private let sampleRate: Double
     private var gainStorage: Float = 1.0
+    private var playbackRateStorage: Float = 1.0
     private var managed: DeckManaged?
     private var scheduleHandle: GainScheduleHandle?
+    private var rateScheduleHandle: RateScheduleHandle?
     private var nextTokenGenerator: UInt64 = 0
     private var terminalTime: TimeInterval = 0
     private var terminalFrame: Int64 = 0
@@ -205,6 +231,7 @@ public final class DabDeck {
         self.sampleRate = mixer.sampleRate
         control.setDeclickFrames(mixer.declickFrameCount)
         control.setScalarGain(gainStorage)
+        control.setPlaybackRate(playbackRateStorage)
     }
 
     deinit {
@@ -317,6 +344,7 @@ public final class DabDeck {
         managed?.scheduledStartBusFrame = nil
         control.setPlaying(false, startBusFrame: 0)
         setScheduleInternal(nil)
+        clearRateScheduleInternal()
         terminalTime = 0
         terminalFrame = 0
         state = .stopped
@@ -345,6 +373,7 @@ public final class DabDeck {
         let previousState = state
         detachManagedNow()
         setScheduleInternal(nil)
+        clearRateScheduleInternal()
         control.setPlaying(false, startBusFrame: 0)
         terminalTime = 0
         terminalFrame = 0
@@ -397,6 +426,7 @@ public final class DabDeck {
         }
         let clamped = min(max(time, 0), duration)
         let targetFrame = Int64((clamped * sampleRate).rounded())
+        clearRateScheduleInternal()
 
         current.producerTask?.cancel()
         guard let ring = PCMRingBuffer(capacityFrames: mixer.ringCapacity()) else {
@@ -496,6 +526,78 @@ public final class DabDeck {
         }
     }
 
+    // MARK: - Playback rate schedule
+
+    /// Schedules a pitch-preserving playback-rate step at an absolute mixed-bus
+    /// output frame. The step is applied by the render callback at every output
+    /// frame whose bus frame is at or after `frame`; multiple steps form an
+    /// ascending schedule and a later call at the same bus frame replaces the
+    /// earlier step. A step whose frame is already past applies on the next
+    /// rendered output frame. Build the schedule before `start(atBusFrame:)` to
+    /// set the rate from the deck's first consumed entry frame, or schedule a
+    /// restore to `1.0` at a transition end frame.
+    ///
+    /// Scheduled steps are retained across pause/resume but cleared by
+    /// `playbackRate = ...`, `seek(to:)`, `prepare`/`load`, `stop()`,
+    /// `unload()`, failure, natural end, and `release()`. Scalar
+    /// `playbackRate` is retained across `prepare`/`stop`/failure/natural end
+    /// until changed explicitly.
+    public func setPlaybackRate(_ rate: Float, atBusFrame frame: Int64) {
+        guard !released else { return }
+        let point = DeckPlaybackRatePoint(busFrame: frame, rate: rate)
+        var steps = playbackRateSteps
+        if let index = steps.firstIndex(where: { $0.busFrame == point.busFrame }) {
+            steps[index] = point
+        } else {
+            steps.append(point)
+            steps.sort { $0.busFrame < $1.busFrame }
+        }
+        publishRateSteps(steps)
+    }
+
+    /// Convenience for `setPlaybackRate(_:atBusFrame:)` using an absolute
+    /// mixed-bus time in seconds.
+    public func setPlaybackRate(_ rate: Float, atBusTime time: TimeInterval) {
+        guard time.isFinite else {
+            setPlaybackRate(rate, atBusFrame: 0)
+            return
+        }
+        let frame = Int64((max(0, time) * sampleRate).rounded())
+        setPlaybackRate(rate, atBusFrame: frame)
+    }
+
+    /// Clears all scheduled bus-frame playback-rate steps without changing the
+    /// scalar `playbackRate`.
+    public func clearPlaybackRateSchedule() {
+        guard !released else { return }
+        clearRateScheduleInternal()
+    }
+
+    private func publishRateSteps(_ steps: [DeckPlaybackRatePoint]) {
+        if steps.isEmpty {
+            clearRateScheduleInternal()
+            return
+        }
+        guard let handle = RateScheduleHandle(points: steps) else { return }
+        let old = rateScheduleHandle
+        control.setRateSchedule(handle)
+        rateScheduleHandle = handle
+        playbackRateSteps = steps
+        if let old {
+            mixer?.retireRateSchedule(old)
+        }
+    }
+
+    private func clearRateScheduleInternal() {
+        let old = rateScheduleHandle
+        control.setRateSchedule(nil)
+        rateScheduleHandle = nil
+        playbackRateSteps = []
+        if let old {
+            mixer?.retireRateSchedule(old)
+        }
+    }
+
     // MARK: - Preparation internals
 
     private func prepareInternal(
@@ -509,6 +611,7 @@ public final class DabDeck {
         }
         let previousEntryID = currentEntry?.id
         cancelManagedForReplacement()
+        clearRateScheduleInternal()
         currentEntry = entry
         duration = 0
         isSeekable = false
@@ -550,6 +653,7 @@ public final class DabDeck {
         }
         control.replaceTimeline(timeline)
         control.setScalarGain(gainStorage)
+        control.setPlaybackRate(playbackRateStorage)
 
         do {
             try mixer.startEngineIfNeeded()
@@ -683,9 +787,10 @@ public final class DabDeck {
         managed.scheduledStartBusFrame = nil
         managed.pauseSettled = false
         state = .playing(entryID: managed.entry.id)
+        let clockRate = Double(DeckPlaybackRateRange.clamp(playbackRateStorage))
         if isFutureScheduled {
             syncClockFrozen(time: currentTime, duration: duration)
-            DRPlayerClockSetPlaybackRate(control.clockHandle, 1.0)
+            DRPlayerClockSetPlaybackRate(control.clockHandle, clockRate)
             DRPlayerClockSetAdvancingAllowed(control.clockHandle, 1)
         } else {
             syncClockAdvancing(time: currentTime, duration: duration)
@@ -776,7 +881,7 @@ public final class DabDeck {
             managed.producerFinished = true
             managed.totalDecodedFrames = max(0, frames)
             if case .playing = state, managed.producerFinished,
-               Int64(managed.ring.framesRead) >= managed.totalDecodedFrames {
+               control.mediaPositionFrames >= Double(managed.totalDecodedFrames) - 1e-6 {
                 _ = maybeFinishNaturalEnd(managed)
             }
         case .metadata(let fields):
@@ -804,22 +909,23 @@ public final class DabDeck {
 
     private func maybeFinishNaturalEnd(_ managed: DeckManaged) -> Bool {
         guard case .playing(let entryID) = state else { return false }
-        let consumed = Int64(managed.ring.framesRead)
+        let mediaFrames = max(0, control.mediaPositionFrames)
         let exhausted = control.naturalEnded
-            || (managed.producerFinished && consumed >= managed.totalDecodedFrames)
+            || (managed.producerFinished &&
+                mediaFrames >= Double(managed.totalDecodedFrames) - 1e-6)
         guard exhausted, managed.startupReady else { return false }
         finishNaturalEnd(managed, entryID: entryID)
         return true
     }
 
     private func finishNaturalEnd(_ managed: DeckManaged, entryID: String) {
-        var finalTime = managed.seekBaseTime
-            + Double(managed.ring.framesRead) / sampleRate
+        let mediaFrames = max(0, control.mediaPositionFrames)
+        var finalTime = managed.seekBaseTime + mediaFrames / sampleRate
         if managed.duration > 0 {
             finalTime = min(finalTime, managed.duration)
         }
         finalTime = max(0, finalTime)
-        let finalFrame = managed.seekStartFrame + Int64(managed.ring.framesRead)
+        let finalFrame = managed.seekStartFrame + Int64(mediaFrames.rounded(.down))
         let finalSnapshot = DeckProgress(
             currentTime: finalTime,
             duration: duration,
@@ -830,6 +936,7 @@ public final class DabDeck {
         terminalFrame = finalFrame
         detachManagedNow()
         setScheduleInternal(nil)
+        clearRateScheduleInternal()
         state = .ended(entryID: entryID)
         syncClockFrozen(time: finalTime, duration: duration)
         emit(.progress(finalSnapshot))
@@ -848,6 +955,7 @@ public final class DabDeck {
             managed?.scheduledStartBusFrame = nil
             control.setPlaying(false, startBusFrame: 0)
             setScheduleInternal(nil)
+            clearRateScheduleInternal()
             terminalTime = currentTime
             terminalFrame = renderedFrame
             state = .failed(entryID: failedID, error: error)
@@ -952,7 +1060,7 @@ public final class DabDeck {
             renderedTime: time,
             duration: duration,
             isAdvancing: true,
-            playbackRate: 1.0
+            playbackRate: Double(DeckPlaybackRateRange.clamp(playbackRateStorage))
         )
     }
 
@@ -998,6 +1106,7 @@ public final class DabDeck {
         released = true
         detachManagedNow()
         setScheduleInternal(nil)
+        clearRateScheduleInternal()
         control.setPlaying(false, startBusFrame: 0)
         state = .idle
         currentEntry = nil

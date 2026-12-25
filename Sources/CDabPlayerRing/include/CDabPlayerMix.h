@@ -17,6 +17,7 @@ typedef struct DRMixBus DRMixBus;
 typedef struct DRMixDeck DRMixDeck;
 typedef struct DRMixTimeline DRMixTimeline;
 typedef struct DRGainSchedule DRGainSchedule;
+typedef struct DRRateSchedule DRRateSchedule;
 
 typedef struct {
     int64_t frame;
@@ -60,6 +61,18 @@ void DRGainScheduleSetPoint(
 );
 void DRGainScheduleDestroy(DRGainSchedule *schedule);
 
+/// Sorted immutable playback-rate steps keyed by absolute mixed-bus output
+/// frame. The render callback applies the latest step whose bus frame is at or
+/// before the output frame being rendered.
+DRRateSchedule *DRRateScheduleCreate(size_t pointCount);
+void DRRateScheduleSetPoint(
+    DRRateSchedule *schedule,
+    size_t index,
+    int64_t busFrame,
+    float rate
+);
+void DRRateScheduleDestroy(DRRateSchedule *schedule);
+
 DRMixDeck *DRMixDeckCreate(double sampleRate);
 void DRMixDeckDestroy(DRMixDeck *deck);
 DRPlayerClock *DRMixDeckClock(const DRMixDeck *deck);
@@ -85,6 +98,17 @@ void DRMixDeckSetScalarGain(DRMixDeck *deck, float gain);
 /// Publishes an immutable gain schedule (or NULL for scalar gain). Returns the
 /// previous schedule pointer for safe retirement by the owner.
 DRGainSchedule *DRMixDeckSetSchedule(DRMixDeck *deck, DRGainSchedule *schedule);
+/// Sets the scalar per-deck playback rate (clamped 0.25...4.0).
+void DRMixDeckSetPlaybackRate(DRMixDeck *deck, float rate);
+/// Publishes an immutable bus-frame-scheduled rate schedule (or NULL).
+/// Returns the previous schedule pointer for safe retirement by the owner.
+DRRateSchedule *DRMixDeckSetRateSchedule(
+    DRMixDeck *deck,
+    DRRateSchedule *schedule
+);
+/// Media/source timeline position in frames relative to the current ring
+/// anchor, updated lock-free by the render callback.
+double DRMixDeckMediaPositionFrames(const DRMixDeck *deck);
 void DRMixDeckSetDeclickFrames(DRMixDeck *deck, uint32_t frames);
 
 int DRMixDeckNaturalEnded(const DRMixDeck *deck);

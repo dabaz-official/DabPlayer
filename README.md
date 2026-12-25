@@ -5,7 +5,7 @@ the path from a remote or local audio resource to decoded PCM and speaker
 output; catalog, metadata, queue policy, persistence, and UI stay in the host
 app.
 
-> **Status:** v1.3 additive public API contract (see
+> **Status:** v1.4 additive public API contract (see
 > [`CHANGELOG.md`](CHANGELOG.md) and the versioning policy in
 > [`docs/interface.md`](docs/interface.md)). The production package at the
 > repository root implements the single-entry core — local/remote MP3, AAC/M4A,
@@ -21,7 +21,8 @@ app.
 > timeline for display-link sampling (rendered and output-latency-compensated
 > audible time), the additive multi-deck `DabMixer`/`DabDeck` shared-engine mix
 > bus with silent prewarm, frame-aligned starts, per-deck clocks/events,
-> sample-level gain envelopes, and public offline manual rendering for
+> sample-level gain envelopes, per-deck pitch-preserving playback rate with
+> shared-bus frame scheduling, and public offline manual rendering for
 > deterministic stereo output, and an iOS `AVAudioSession`
 > interruption/route-change coordinator. Known validation and fixture limits
 > are recorded in `docs/phase-1-notes.md`, `docs/phase-2-notes.md`,
@@ -39,7 +40,8 @@ DabPlayer owns:
 - gapless playback, including encoder-delay and padding trimming
 - a linear playback queue with just-in-time next-track preloading
 - a shared-engine multi-deck mix bus with silent prewarm, frame-aligned starts,
-  per-deck state/clocks/errors, and sample-level per-deck gain envelopes
+  per-deck state/clocks/errors, sample-level per-deck gain envelopes, and
+  per-deck pitch-preserving playback rate with exact bus-frame scheduling
 - a main-actor playback facade with state, progress, and error events
 - a lock-free audio-clock timeline (`PlayerClock`) that hosts can sample at
   display refresh rate for rendered or latency-compensated audible time
@@ -150,6 +152,8 @@ incoming.setGainEnvelope(DeckGainEnvelope(points: [
     DeckGainPoint(frame: 0, gain: 0),
     DeckGainPoint(frame: 128, gain: 0.4)
 ]))
+incoming.playbackRate = 0.92 // optional pitch-preserving tempo match
+incoming.setPlaybackRate(1.0, atBusFrame: endBusFrame) // exact restore step
 incoming.start(atBusFrame: startFrame)
 ```
 
@@ -162,9 +166,14 @@ gain changes and deck start/pause/stop use a click-free declick ramp (default
 64 frames), and an explicit envelope active at start is applied sample-exactly
 so the host owns the fade curve. All decks share one `AVAudioEngine`; gain and
 envelope evaluation happen per frame in the render callback with no locks,
-allocation, or actor hops. See
-[`docs/interface.md`](docs/interface.md#multi-deck-mixer-and-output-bus) and
-[`docs/adr/0003-multi-deck-mixer.md`](docs/adr/0003-multi-deck-mixer.md).
+allocation, or actor hops. Per-deck `playbackRate` is pitch-preserving (WSOLA
+time stretch inside the shared mix callback, `0.25...4.0`, default `1.0`);
+timeline/clock/progress/natural-end remain media/source values, while
+`start(atBusFrame:)` and scheduled rate steps use the shared mixed-bus output
+frame coordinate. See
+[`docs/interface.md`](docs/interface.md#multi-deck-mixer-and-output-bus),
+[`docs/adr/0003-multi-deck-mixer.md`](docs/adr/0003-multi-deck-mixer.md), and
+[`docs/adr/0004-per-deck-playback-rate.md`](docs/adr/0004-per-deck-playback-rate.md).
 
 ## Documents
 
@@ -198,6 +207,9 @@ allocation, or actor hops. See
 - [`docs/adr/0003-multi-deck-mixer.md`](docs/adr/0003-multi-deck-mixer.md) —
   architecture decision: additive shared-engine multi-deck mixer and
   sample-level gain envelopes
+- [`docs/adr/0004-per-deck-playback-rate.md`](docs/adr/0004-per-deck-playback-rate.md) —
+  architecture decision: per-deck pitch-preserving WSOLA playback rate and
+  exact bus-frame rate-step scheduling
 - [`docs/design-review-risks.md`](docs/design-review-risks.md) — risks and
   clarifications to settle during Phase 0
 - [`AGENTS.md`](AGENTS.md) — project contract, pins, commands, and gates
@@ -237,9 +249,10 @@ device and is not part of the CI suite:
    AirPlay 2 renderer evaluation.
 4. **Multi-deck mechanism & DabMix** — `DabPlayer` now provides the additive
    shared-engine `DabMixer`/`DabDeck` bus, silent prewarm, frame-aligned
-   starts, per-deck clocks/events, and sample-level gain envelopes. The
-   separate `DabMix` package builds dual-deck crossfade curves, transition
-   policy, and later beat-aware AutoMix research on top of it.
+   starts, per-deck clocks/events, sample-level gain envelopes, and
+   pitch-preserving per-deck playback rate with bus-frame scheduling. The
+   separate `DabMix` package builds dual-deck crossfade curves, beat-matched
+   transition policy, and later AutoMix research on top of it.
 
 FLAC is decoded through the system AudioToolbox decoder with a bounded
 byte-range seek planner for fixed-block streams. Ogg Vorbis is deferred per

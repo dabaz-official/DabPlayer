@@ -577,6 +577,366 @@ final class DeckMixerTests: XCTestCase {
         XCTAssertTrue(silence.right.allSatisfy { $0 == 0 })
     }
 
+    private func zeroCrossingFrequency(_ samples: [Float], sampleRate: Double) -> Double {
+        guard samples.count > 2 else { return 0 }
+        var crossings = 0
+        var previous = samples[0]
+        for index in 1..<samples.count {
+            let value = samples[index]
+            if previous <= 0 && value > 0 {
+                crossings += 1
+            }
+            previous = value
+        }
+        return Double(crossings) * sampleRate / Double(samples.count)
+    }
+
+    func testPlaybackRateClampingAndScheduleManagement() {
+        let mixer = makeMixer(declickFrames: 0)
+        let deck = mixer.makeDeck(id: "rate")!
+        XCTAssertEqual(deck.playbackRate, 1.0)
+        XCTAssertTrue(deck.playbackRateSteps.isEmpty)
+
+        deck.playbackRate = 0.1
+        XCTAssertEqual(deck.playbackRate, 0.25)
+        deck.playbackRate = 9.0
+        XCTAssertEqual(deck.playbackRate, 4.0)
+        deck.playbackRate = .nan
+        XCTAssertEqual(deck.playbackRate, 1.0)
+        deck.playbackRate = .infinity
+        XCTAssertEqual(deck.playbackRate, 1.0)
+        deck.playbackRate = 0.92
+        XCTAssertEqual(deck.playbackRate, 0.92)
+
+        deck.setPlaybackRate(0.95, atBusFrame: 300)
+        deck.setPlaybackRate(1.0, atBusFrame: 200)
+        XCTAssertEqual(deck.playbackRateSteps, [
+            DeckPlaybackRatePoint(busFrame: 200, rate: 1.0),
+            DeckPlaybackRatePoint(busFrame: 300, rate: 0.95)
+        ])
+        deck.setPlaybackRate(0.9, atBusFrame: 200)
+        XCTAssertEqual(deck.playbackRateSteps.first, DeckPlaybackRatePoint(busFrame: 200, rate: 0.9))
+        deck.setPlaybackRate(99.0, atBusFrame: -5)
+        XCTAssertEqual(deck.playbackRateSteps.first, DeckPlaybackRatePoint(busFrame: 0, rate: 4.0))
+        XCTAssertEqual(DeckPlaybackRatePoint(busFrame: 1, rate: .nan).rate, 1.0)
+
+        deck.playbackRate = 1.05
+        XCTAssertTrue(deck.playbackRateSteps.isEmpty)
+        deck.setPlaybackRate(0.88, atBusFrame: 10)
+        XCTAssertFalse(deck.playbackRateSteps.isEmpty)
+        deck.clearPlaybackRateSchedule()
+        XCTAssertTrue(deck.playbackRateSteps.isEmpty)
+        XCTAssertEqual(deck.playbackRate, 1.05)
+    }
+
+    func testConstantNonUnitRatePreservesPitchAndNaturalEndTiming() async throws {
+        let expected = try decodeReferenceFixture("pair_a_lame.mp3")
+        XCTAssertEqual(expected.frameCount, 22_050)
+        let sampleRate = 44_100.0
+        let rates: [Float] = [0.92, 1.08, 0.5, 2.0]
+        for rate in rates {
+            let mixer = makeMixer(declickFrames: 0)
+            let recorder = MixEventRecorder()
+            mixer.delegate = recorder
+            let deck = try XCTUnwrap(mixer.makeDeck(id: "a"))
+            try await prepareDeck(deck, entryID: "a", fixture: "pair_a_lame.mp3")
+            deck.playbackRate = rate
+            deck.setGainEnvelope(DeckGainEnvelope(points: [DeckGainPoint(frame: 0, gain: 1)]))
+            deck.start()
+            XCTAssertEqual(deck.state, .playing(entryID: "a"))
+
+            let expectedEndFrame = Int(
+                (Double(expected.frameCount) / Double(rate)).rounded(.up)
+            )
+            let mid = expectedEndFrame / 2
+            var renderedLeft: [Float] = []
+            var renderedRight: [Float] = []
+            var renderedCount = 0
+            while renderedCount < expectedEndFrame {
+                let chunk = min(4_096, expectedEndFrame - renderedCount)
+                let block = try render(mixer, frames: chunk)
+                renderedLeft.append(contentsOf: block.left)
+                renderedRight.append(contentsOf: block.right)
+                renderedCount += chunk
+                if renderedCount <= mid { continue }
+                let media = Double(renderedCount) * Double(rate)
+                let expectedFrame = Int64(min(media.rounded(.down), Double(expected.frameCount)))
+                XCTAssertEqual(
+                    deck.renderedFrame,
+                    expectedFrame,
+                    "rate \(rate) at output \(renderedCount)"
+                )
+            }
+            XCTAssertEqual(renderedLeft.count, expectedEndFrame)
+            XCTAssertEqual(deck.renderedFrame, Int64(expected.frameCount), "rate \(rate)")
+            XCTAssertEqual(deck.currentTime, deck.duration, accuracy: 0.02, "rate \(rate)")
+
+            let ended = await waitUntil(timeout: 5.0) {
+                if case .ended(let id) = deck.state { return id == "a" }
+                return false
+            }
+            XCTAssertTrue(ended, "rate \(rate) did not end")
+            XCTAssertEqual(recorder.endedDeckIDs.filter { $0 == "a" }.count, 1)
+            let clock = try XCTUnwrap(deck.clock())
+            XCTAssertEqual(clock.renderedTime, deck.duration, accuracy: 0.02, "rate \(rate)")
+            XCTAssertFalse(clock.isAdvancing)
+            XCTAssertEqual(clock.playbackRate, 0, "rate \(rate)")
+            XCTAssertFalse(mixer.lastRenderUnderrun, "rate \(rate) underrun")
+
+            let analysisStart = expectedEndFrame / 4
+            let analysisEnd = max(analysisStart + 1, expectedEndFrame * 3 / 4)
+            let segment = Array(renderedLeft[analysisStart..<analysisEnd])
+            let frequency = zeroCrossingFrequency(segment, sampleRate: sampleRate)
+            XCTAssertEqual(frequency, 440.0, accuracy: 25.0, "rate \(rate) pitch")
+            XCTAssertTrue(
+                segment.contains { abs($0) > 0.05 },
+                "rate \(rate) produced silent stretched output"
+            )
+            XCTAssertTrue(renderedRight.count == renderedLeft.count)
+        }
+    }
+
+    func testScheduledRateRestoreAtExactBusFrameAndPastSchedule() async throws {
+        let expected = try decodeReferenceFixture("pair_a_lame.mp3")
+        let sampleRate = 44_100.0
+        let slowRate: Float = 0.92
+        let slowRateValue = Double(slowRate)
+        let mixer = makeMixer(declickFrames: 0)
+        let deck = try XCTUnwrap(mixer.makeDeck(id: "a"))
+        try await prepareDeck(deck, entryID: "a", fixture: "pair_a_lame.mp3")
+        deck.playbackRate = slowRate
+        deck.setGainEnvelope(DeckGainEnvelope(points: [DeckGainPoint(frame: 0, gain: 1)]))
+        let startBus: Int64 = 100
+        let restoreBus: Int64 = startBus + 4_096
+        deck.setPlaybackRate(1.0, atBusFrame: restoreBus)
+        deck.start(atBusFrame: startBus)
+
+        let preRoll = try render(mixer, frames: Int(startBus))
+        XCTAssertTrue(preRoll.left.allSatisfy { $0 == 0 })
+        let before = try render(mixer, frames: 4_096)
+        XCTAssertFalse(before.left.allSatisfy { $0 == 0 })
+        // The deck starts from its first entry frame at the scheduled bus
+        // frame; the WSOLA startup block plays the initial source frames 1:1.
+        assertSamples(
+            Array(before.left[0..<128]),
+            Array(expected.left[0..<128]),
+            accuracy: 1e-6
+        )
+        let beforeMedia = 4_096.0 * slowRateValue
+        XCTAssertEqual(Double(deck.renderedFrame), beforeMedia.rounded(.down))
+        XCTAssertEqual(
+            deck.currentTime,
+            beforeMedia / sampleRate,
+            accuracy: 1e-6
+        )
+        XCTAssertEqual(
+            try XCTUnwrap(deck.clock()).playbackRate,
+            slowRateValue,
+            accuracy: 1e-9
+        )
+
+        let boundary = try render(mixer, frames: 1)
+        XCTAssertNotEqual(boundary.left[0], 0)
+        XCTAssertEqual(
+            deck.renderedFrame,
+            Int64((beforeMedia + 1.0).rounded(.down))
+        )
+        XCTAssertEqual(
+            deck.currentTime,
+            (beforeMedia + 1.0) / sampleRate,
+            accuracy: 1e-6
+        )
+        let boundaryClock = try XCTUnwrap(deck.clock())
+        XCTAssertEqual(boundaryClock.playbackRate, 1.0, accuracy: 1e-9)
+        XCTAssertEqual(
+            boundaryClock.renderedTime,
+            (beforeMedia + 1.0) / sampleRate,
+            accuracy: 1e-6
+        )
+        let after = try render(mixer, frames: 999)
+        XCTAssertFalse(after.left.allSatisfy { $0 == 0 })
+        let boundarySamples = Array(before.left.suffix(64))
+            + [boundary.left[0]]
+            + Array(after.left.prefix(63))
+        let boundaryRMS = sqrt(
+            boundarySamples.reduce(Double(0)) { $0 + Double($1) * Double($1) }
+                / Double(boundarySamples.count)
+        )
+        XCTAssertGreaterThan(boundaryRMS, 0.05)
+        XCTAssertEqual(
+            deck.renderedFrame,
+            Int64((beforeMedia + 1_000.0).rounded(.down))
+        )
+        XCTAssertEqual(
+            try XCTUnwrap(deck.clock()).playbackRate,
+            1.0,
+            accuracy: 1e-9
+        )
+
+        // A schedule whose bus frame has already passed applies on the next
+        // rendered output frame (latest due step wins).
+        let currentBus = mixer.renderedFrames
+        let pastMedia = controlMediaPosition(deck)
+        deck.setPlaybackRate(0.5, atBusFrame: currentBus - 50)
+        _ = try render(mixer, frames: 64)
+        let afterPast = controlMediaPosition(deck)
+        XCTAssertEqual(afterPast - pastMedia, 32.0, accuracy: 1e-6)
+        XCTAssertEqual(try XCTUnwrap(deck.clock()).playbackRate, 0.5, accuracy: 1e-9)
+    }
+
+    private func controlMediaPosition(_ deck: DabDeck) -> Double {
+        let media = deck.control.mediaPositionFrames
+        return media
+    }
+
+    func testScheduledRateStepsBeforeStartAndDuplicateOverride() async throws {
+        let mixer = makeMixer(declickFrames: 0)
+        let deck = try XCTUnwrap(mixer.makeDeck(id: "a"))
+        try await prepareDeck(deck, entryID: "a", fixture: "pair_a_lame.mp3")
+        deck.setGainEnvelope(DeckGainEnvelope(points: [DeckGainPoint(frame: 0, gain: 1)]))
+        deck.setPlaybackRate(0.5, atBusFrame: 200)
+        deck.setPlaybackRate(2.0, atBusFrame: 100)
+        XCTAssertEqual(deck.playbackRateSteps, [
+            DeckPlaybackRatePoint(busFrame: 100, rate: 2.0),
+            DeckPlaybackRatePoint(busFrame: 200, rate: 0.5)
+        ])
+        deck.start()
+
+        _ = try render(mixer, frames: 100)
+        XCTAssertEqual(deck.renderedFrame, 100)
+        _ = try render(mixer, frames: 100)
+        XCTAssertEqual(deck.renderedFrame, 300)
+        _ = try render(mixer, frames: 100)
+        XCTAssertEqual(deck.renderedFrame, 350)
+        XCTAssertEqual(try XCTUnwrap(deck.clock()).playbackRate, 0.5, accuracy: 1e-9)
+
+        deck.setPlaybackRate(1.0, atBusFrame: 200)
+        XCTAssertEqual(deck.playbackRateSteps.last, DeckPlaybackRatePoint(busFrame: 200, rate: 1.0))
+        _ = try render(mixer, frames: 64)
+        // The replacement step at frame 200 is already past and wins from the
+        // next rendered frame.
+        XCTAssertEqual(deck.renderedFrame, 414)
+        XCTAssertEqual(try XCTUnwrap(deck.clock()).playbackRate, 1.0, accuracy: 1e-9)
+    }
+
+    func testTwoDecksAtDifferentRatesMixDeterministically() async throws {
+        let frames = 512
+        func run(
+            rateA: Float,
+            rateB: Float,
+            includeA: Bool,
+            includeB: Bool
+        ) async throws -> ([Float], [Float], DabMixer, DabDeck, DabDeck) {
+            let mixer = makeMixer(declickFrames: 0)
+            let deckA = try XCTUnwrap(mixer.makeDeck(id: "a"))
+            let deckB = try XCTUnwrap(mixer.makeDeck(id: "b"))
+            try await prepareDeck(deckA, entryID: "a", fixture: "pair_a_lame.mp3")
+            try await prepareDeck(deckB, entryID: "b", fixture: "pair_b_lame.mp3")
+            deckA.playbackRate = rateA
+            deckB.playbackRate = rateB
+            let unity = DeckGainEnvelope(points: [DeckGainPoint(frame: 0, gain: 1)])
+            deckA.setGainEnvelope(unity)
+            deckB.setGainEnvelope(unity)
+            if includeA { deckA.start() }
+            if includeB { deckB.start() }
+            let output = try render(mixer, frames: frames)
+            return (output.left, output.right, mixer, deckA, deckB)
+        }
+
+        let (leftA, rightA, _, _, _) = try await run(
+            rateA: 1.08,
+            rateB: 1.0,
+            includeA: true,
+            includeB: false
+        )
+        let (leftB, rightB, _, _, _) = try await run(
+            rateA: 1.08,
+            rateB: 1.0,
+            includeA: false,
+            includeB: true
+        )
+        let (leftAB, rightAB, mixer, deckA, deckB) = try await run(
+            rateA: 1.08,
+            rateB: 1.0,
+            includeA: true,
+            includeB: true
+        )
+        for index in 0..<frames {
+            XCTAssertEqual(leftAB[index], leftA[index] + leftB[index], accuracy: 1e-6)
+            XCTAssertEqual(rightAB[index], rightA[index] + rightB[index], accuracy: 1e-6)
+        }
+        let rateAValue = Double(Float(1.08))
+        XCTAssertEqual(
+            deckA.renderedFrame,
+            Int64(floor(Double(frames) * rateAValue))
+        )
+        XCTAssertEqual(deckB.renderedFrame, Int64(frames))
+        XCTAssertEqual(deckB.currentTime, Double(frames) / 44_100.0, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(deckB.clock()).playbackRate, 1.0, accuracy: 1e-9)
+        _ = mixer
+    }
+
+    func testNonUnitRatePauseSeekStopUnloadReleaseLifecycle() async throws {
+        let mixer = makeMixer(declickFrames: 0)
+        let deck = try XCTUnwrap(mixer.makeDeck(id: "a"))
+        try await prepareDeck(deck, entryID: "a", fixture: "pair_a_lame.mp3")
+        deck.playbackRate = 2.0
+        deck.setGainEnvelope(DeckGainEnvelope(points: [DeckGainPoint(frame: 0, gain: 1)]))
+        deck.setPlaybackRate(0.5, atBusFrame: 50_000)
+        deck.start()
+        _ = try render(mixer, frames: 500)
+        XCTAssertEqual(deck.renderedFrame, 1_000)
+
+        deck.pause()
+        XCTAssertEqual(deck.state, .paused(entryID: "a"))
+        let pausedOutput = try render(mixer, frames: 64)
+        XCTAssertTrue(pausedOutput.left.allSatisfy { $0 == 0 })
+        XCTAssertEqual(deck.renderedFrame, 1_000)
+        XCTAssertEqual(deck.playbackRateSteps.count, 1)
+
+        deck.resume()
+        _ = try render(mixer, frames: 500)
+        XCTAssertEqual(deck.renderedFrame, 2_000)
+
+        deck.seek(to: 0.1)
+        XCTAssertTrue(deck.playbackRateSteps.isEmpty)
+        XCTAssertEqual(deck.playbackRate, 2.0)
+        let resumed = await waitUntil(timeout: 5.0) {
+            if case .playing(let id) = deck.state { return id == "a" }
+            return false
+        }
+        XCTAssertTrue(resumed)
+        XCTAssertEqual(deck.renderedFrame, 4_410)
+        XCTAssertEqual(deck.currentTime, 0.1, accuracy: 1e-6)
+        _ = try render(mixer, frames: 500)
+        XCTAssertEqual(deck.renderedFrame, 5_410)
+        XCTAssertEqual(deck.currentTime, 0.1 + 1_000.0 / 44_100.0, accuracy: 1e-6)
+
+        deck.setPlaybackRate(1.0, atBusFrame: 60_000)
+        deck.stop()
+        XCTAssertEqual(deck.state, .stopped)
+        XCTAssertEqual(deck.renderedFrame, 0)
+        XCTAssertTrue(deck.playbackRateSteps.isEmpty)
+        XCTAssertEqual(deck.playbackRate, 2.0)
+
+        deck.playbackRate = 0.5
+        deck.prepare(AudioEntry(id: "again", source: .file(url: TestFixtures.url("pair_b_lame.mp3"))))
+        let ready = await waitUntil(timeout: 5.0) {
+            if case .ready(let id) = deck.state { return id == "again" }
+            return false
+        }
+        XCTAssertTrue(ready)
+        XCTAssertEqual(deck.playbackRate, 0.5)
+        deck.setPlaybackRate(1.0, atBusFrame: 100_000)
+        deck.unload()
+        XCTAssertEqual(deck.state, .idle)
+        XCTAssertTrue(deck.playbackRateSteps.isEmpty)
+        XCTAssertEqual(deck.playbackRate, 0.5)
+        deck.release()
+        XCTAssertEqual(deck.state, .idle)
+        XCTAssertNil(mixer.deck("a"))
+    }
+
     func testNaturalEndEventsBusClockAndTap() async throws {
         let expected = try decodeReferenceFixture("pair_a_lame.mp3")
         let mixer = makeMixer(declickFrames: 0)

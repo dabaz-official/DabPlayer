@@ -44,6 +44,30 @@ final class GainScheduleHandle: @unchecked Sendable {
     }
 }
 
+
+/// Swift owner for an immutable C playback-rate schedule.
+final class RateScheduleHandle: @unchecked Sendable {
+    let handle: OpaquePointer
+    let points: [DeckPlaybackRatePoint]
+
+    init?(points: [DeckPlaybackRatePoint]) {
+        guard !points.isEmpty,
+              let handle = DRRateScheduleCreate(points.count)
+        else {
+            return nil
+        }
+        for (index, point) in points.enumerated() {
+            DRRateScheduleSetPoint(handle, index, point.busFrame, point.rate)
+        }
+        self.handle = handle
+        self.points = points
+    }
+
+    deinit {
+        DRRateScheduleDestroy(handle)
+    }
+}
+
 /// Swift owner for one C deck control block.
 final class DeckMixControl: @unchecked Sendable {
     let handle: OpaquePointer
@@ -79,6 +103,18 @@ final class DeckMixControl: @unchecked Sendable {
 
     func setSchedule(_ schedule: GainScheduleHandle?) {
         _ = DRMixDeckSetSchedule(handle, schedule?.handle)
+    }
+
+    func setPlaybackRate(_ rate: Float) {
+        DRMixDeckSetPlaybackRate(handle, rate)
+    }
+
+    func setRateSchedule(_ schedule: RateScheduleHandle?) {
+        _ = DRMixDeckSetRateSchedule(handle, schedule?.handle)
+    }
+
+    var mediaPositionFrames: Double {
+        DRMixDeckMediaPositionFrames(handle)
     }
 
     func setDeclickFrames(_ frames: Int) {

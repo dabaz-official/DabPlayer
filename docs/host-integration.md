@@ -152,22 +152,37 @@ Typical crossfade scheduling uses the mechanism only, not policy:
    prewarm at its prepared frame; it consumes no ring frames).
 2. Read `deck.renderedFrame` and `mixer.renderedFrames`; choose a shared bus
    start frame and compute power-curve breakpoints for your fade as a
-   `DeckGainEnvelope` in absolute deck timeline frames.
-3. `setGainEnvelope(_:)` and `start(atBusFrame:)` on both decks as needed;
+   `DeckGainEnvelope` in absolute deck timeline (media) frames.
+3. For beat matching, set `incoming.playbackRate` before the scheduled start
+   (pitch-preserving, default `1.0`, clamped `0.25...4.0`) and schedule
+   `incoming.setPlaybackRate(1.0, atBusFrame: endBusFrame)` for an exact
+   bus-frame restore. A scheduled step at or before the first consumed frame
+   applies from that frame; steps already past apply on the next rendered
+   frame. `playbackRate = ...` clears scheduled steps; `prepare`/`seek`/
+   `stop`/`unload`/end/failure/release also clear steps while scalar
+   `playbackRate` persists (pause/resume retains steps).
+4. `setGainEnvelope(_:)` and `start(atBusFrame:)` on both decks as needed;
    `start(atBusFrame:)` aligns the first consumed entry frame to the exact
-   mixed-bus sample frame.
-4. Adjust/clear envelopes or scalar `gain` during playback; scalar updates and
+   mixed-bus sample frame. Under non-unit rate, `currentTime`, `renderedFrame`,
+   `duration`, progress, and deck clocks remain media/source timeline values
+   (media advances at the effective rate per output frame); gain envelope
+   breakpoints are media frames too, so an `F`-frame envelope lasts `F / rate`
+   output frames. The audio grain boundary for a mid-play rate step is at the
+   next 256-output-frame WSOLA block (documented short internal window); the
+   timeline/clock boundary is exact.
+5. Adjust/clear envelopes or scalar `gain` during playback; scalar updates and
    start/pause/stop use the configured declick ramp, while an explicit envelope
    active at start is applied sample-exactly so your curve owns the fade.
-5. `stop()` a deck for a click-free declick exit (keeping the deck reusable),
+6. `stop()` a deck for a click-free declick exit (keeping the deck reusable),
    or `release()`/`removeDeck(_:)` for immediate teardown and slot reuse.
 
 See [`interface.md`](interface.md#multi-deck-mixer-and-output-bus) for the full
 public declarations, event ordering, gain/envelope semantics, lifecycle, and
 real-time thread-safety rules, and
-[`adr/0003-multi-deck-mixer.md`](adr/0003-multi-deck-mixer.md) for the design
-decision. Crossfade curves, transition policy, beat analysis, and AutoMix
-remain outside DabPlayer.
+[`adr/0003-multi-deck-mixer.md`](adr/0003-multi-deck-mixer.md) and
+[`adr/0004-per-deck-playback-rate.md`](adr/0004-per-deck-playback-rate.md) for
+the design decisions. Crossfade curves, beat-matching planning, transition
+policy, and AutoMix remain outside DabPlayer.
 
 ## Conditioning the output format
 

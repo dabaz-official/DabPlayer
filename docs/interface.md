@@ -1,13 +1,14 @@
 # DabPlayer Interface Contract
 
-> **Status:** v1.3 additive public API contract (see
+> **Status:** v1.4 additive public API contract (see
 > [`CHANGELOG.md`](../CHANGELOG.md)). The single-entry core, preloaded gapless
 > linear queue transitions, bounded byte-range MP3 seek (CBR/VBR,
 > matching-rate and resampled output), sequential ICY HTTP streaming with
 > metadata events, FLAC decoding/playback and bounded fixed-block seek,
 > built-in parametric equalizer, custom effect units, mixed-output audio tap,
 > the audio-clock-driven `PlayerClock` timeline, the additive multi-deck
-> `DabMixer` / `DabDeck` output-mix API with per-frame gain envelopes and
+> `DabMixer` / `DabDeck` output-mix API with per-frame gain envelopes,
+> per-deck pitch-preserving playback rate with bus-frame scheduling, and
 > public offline manual rendering, and the iOS interruption/route-change
 > coordinator are implemented. Public Swift spelling and defaults are covered
 > by the versioning policy below; host setup is illustrated in
@@ -296,7 +297,8 @@ extension DabPlayer {
 The additive `DabMixer` / `DabDeck` surface provides the multi-deck mechanism
 for a host or `DabMix` to schedule crossfades. It does not contain crossfade
 curves, transition policy, beat analysis, or AutoMix, and it does not alter
-`DabPlayer` or its linear queue. It also includes a public offline
+`DabPlayer` or its linear queue. It also includes per-deck pitch-preserving
+playback rate with shared-bus frame scheduling and a public offline
 manual-rendering mode for deterministic sample-level tests and host offline
 processing.
 
@@ -365,6 +367,18 @@ public struct DeckGainEnvelope: Sendable, Equatable {
     public init(points: [DeckGainPoint])
 }
 
+public enum DeckPlaybackRateRange {
+    public static let minimum: Float = 0.25
+    public static let maximum: Float = 4.0
+    public static func clamp(_ rate: Float) -> Float
+}
+
+public struct DeckPlaybackRatePoint: Sendable, Equatable {
+    public var busFrame: Int64          // absolute mixed-bus output frame
+    public var rate: Float              // clamped 0.25...4.0; non-finite -> 1
+    public init(busFrame: Int64, rate: Float)
+}
+
 @MainActor
 public protocol DabMixerDelegate: AnyObject {
     func dabMixer(_ mixer: DabMixer, deckID: DeckID, didEmit event: DeckEvent)
@@ -413,6 +427,8 @@ public final class DabDeck {
     public private(set) var isSeekable: Bool
     public var gain: Float               // scalar deck gain 0...1
     public private(set) var gainEnvelope: DeckGainEnvelope?
+    public var playbackRate: Float       // scalar pitch-preserving rate 0.25...4
+    public private(set) var playbackRateSteps: [DeckPlaybackRatePoint]
     public var lastRenderUnderrun: Bool { get }
 
     public var currentTime: TimeInterval { get }
@@ -439,6 +455,9 @@ public final class DabDeck {
     public func release()
     public func seek(to time: TimeInterval)
     public func setGainEnvelope(_ envelope: DeckGainEnvelope?)
+    public func setPlaybackRate(_ rate: Float, atBusFrame frame: Int64)
+    public func setPlaybackRate(_ rate: Float, atBusTime time: TimeInterval)
+    public func clearPlaybackRateSchedule()
 }
 ```
 
@@ -550,12 +569,76 @@ public final class DabDeck {
   deck per callback and evaluates gain per frame; it performs no locks,
   allocation, or concurrency hops.
 
+### Per-deck playback rate and bus-frame schedules
+
+- **Range and pitch behavior:** `DabDeck.playbackRate` defaults to `1.0` and
+  is clamped to `DeckPlaybackRateRange.minimum...maximum` (`0.25...4.0`) with
+  non-finite values mapped to `1.0`, matching `DabPlayer.rate`. Non-unit rates
+  are pitch-preserving tempo changes (source pitch is preserved), never raw
+  resampling pitch shift. The rate of one deck never alters another deck on
+  the shared bus. `DabPlayer.rate` on the single-deck facade is unchanged.
+- **Scalar vs scheduled steps:** `playbackRate = value` sets the scalar rate
+  and clears all scheduled steps. `setPlaybackRate(_:atBusFrame:)` (or
+  `atBusTime:` converted with `sampleRate`) schedules an additional step in an
+  ascending, immutable `busFrame` schedule exposed as `playbackRateSteps`:
+  the latest step whose `busFrame <=` the output frame being rendered wins.
+  Calling at the same bus frame replaces that step; multiple distinct frames
+  form a multi-step schedule. Steps are evaluated by the render callback for
+  every output frame at the exact absolute shared-bus frame, with no
+  main-thread timer.
+- **Preparation and scheduling:** rate can be set while loading, ready, or
+  paused before a scheduled `start(atBusFrame:)`; it applies starting with the
+  deck's first consumed entry frame. A step whose frame is already past at
+  publication applies from the next rendered output frame without
+  retroactively altering already-rendered audio or the media position.
+  `clearPlaybackRateSchedule()` clears steps without changing the scalar rate.
+  Scheduled steps are retained across pause/resume (steps whose bus frames
+  pass while paused are applied on the first frame after resume), but are
+  cleared by scalar `playbackRate = ...`, `prepare`/`load`, `seek(to:)`,
+  `stop()`, `unload()`, terminal failure, natural end, and `release()`.
+  Scalar `playbackRate` is retained across `prepare`/`stop`/failure/natural
+  end until changed; pause/resume does not reset it.
+- **Time-stretch and boundary behavior:** non-unit playback uses a streaming
+  WSOLA (waveform-similarity overlap-add) time-stretch per deck inside the C
+  mix callback: 512-frame Hann window, 256-frame synthesis hop, ±128-frame
+  similarity search, fixed per-deck FIFO lookahead, no per-deck engine and no
+  render-path allocation or locks. Decks that stay at `1.0` for their entire
+  timeline use the existing direct PCM path and remain sample-exact. A rate
+  step is exact in the media ruler, clock, natural-end integration, and
+  scheduled bus boundary at the output frame: a 1.0 -> non-1.0 change engages
+  the stretcher continuously from the next source frame. Because grain
+  selection is block-based, an already-engaged stretcher's audio grain switches
+  at the next 256-output-frame synthesis block boundary (at most about 5.8 ms
+  at 44.1 kHz) with Hann overlap/similarity alignment and no silence gap or
+  click; the timeline/clock/event boundary is exact at the scheduled frame.
+  See ADR 0004 for the architecture and known quality limits.
+- **Timing under rate:** `currentTime`, `renderedTime`, `renderedFrame`,
+  `duration`, `bufferedTime`, `DeckProgress`, and deck clock `renderedTime`
+  are **media/source timeline** values. Under an effective rate `R` the media
+  ruler advances `R` media frames per output frame; a constant-rate deck
+  reaches natural end after `ceil(remainingMediaFrames / R)` output frames
+  (the final WSOLA window may smooth per ADR 0004). `renderedFrame` is
+  `seekStartFrame + floor(mediaPosition)` clamped to the duration media-frame
+  bound. `DeckProgress`/events stay ordered and throttled as before; natural
+  end emits final progress, `.stateChanged(.ended)`, and `.ended` once.
+  Clock anchors publish the effective deck rate as `playbackRate`, so
+  `clock().renderedTime(atHostTime:)` extrapolates media time at the effective
+  rate while advancing; `DabMixer.clock()` remains the mixed-bus output-frame
+  clock. Gain envelope breakpoints remain in media timeline frames (at rate
+  `R` an envelope spanning `F` media frames lasts `F / R` output frames);
+  declick ramps remain in output frames. Seek, pause/resume, stop, unload,
+  failure isolation, manual offline rendering, and slot reuse retain the
+  documented behavior above under non-unit rate; a streaming deck without
+  enough FIFO/ring lookahead reports the normal buffering/underrun state and
+  resumes from the frozen media ruler.
+
 ### Deck state, timing, clocks, and events
 
 - **Live frame reads:** `DabDeck.currentTime`/`renderedTime`/`renderedFrame`
-  derive from the active ring's lock-free read count plus the seek base, so a
-  host can inspect frame position between renders without waiting for the
-  125 ms progress tick. `bufferedTime` is the absolute buffered position on the
+  derive from the render callback's lock-free media/source position plus the
+  seek base, so a host can inspect frame position between renders without
+  waiting for the 125 ms progress tick. Under playback rate `R` this media
+  position advances at `R` source frames per output frame as documented above. `bufferedTime` is the absolute buffered position on the
   same timeline (nil when unknown/not applicable). `duration` and `isSeekable`
   update when the container opens. Terminal `.stopped`/`.idle` report zero;
   `.ended`/`.failed` retain their final position and entry info.
@@ -563,8 +646,9 @@ public final class DabDeck {
   the same render callback as the single-deck engine, using the same
   `PlayerClock` fields/`mach_absolute_time` host-time domain.
   `DabDeck.clock()` returns `renderedTime`, `referenceHostTime`, `duration`,
-  `playbackRate`, `outputLatency`, `isAdvancing`; `renderedTime(atHostTime:)`
-  and `audibleTime(atHostTime:)` mirror `DabPlayer`'s methods. Manual rendering
+  `playbackRate` (the effective pitch-preserving deck rate while advancing),
+  `outputLatency`, `isAdvancing`; `renderedTime(atHostTime:)` and
+  `audibleTime(atHostTime:)` mirror `DabPlayer`'s methods. Manual rendering
   reports zero output latency; realtime refreshes the shared output latency
   and applies it to every deck clock. A deck clock freezes when not advancing,
   including ready/paused/stopped/ended/failed and render underruns; a deck
@@ -588,11 +672,13 @@ public final class DabDeck {
   terminal per-deck failure (after state becomes `.failed`), and `metadata`
   for ICY snapshots when the deck is ready/playing/paused/buffering. Status
   events and progress remain main-actor ordered per mixer.
-- **Natural end:** when a deck's producer is finished and its ring is fully
-  consumed (or the render callback marks source end), the deck emits a final
-  progress snapshot, enters `.ended(entryID:)`, freezes its clock at the final
-  timeline position, emits `.stateChanged(.ended)` and `.ended(entryID:)`, and
-  releases its ring/timeline. Other decks are unaffected.
+- **Natural end:** when a deck's producer is finished and the media ruler has
+  consumed the full entry (under rate `R`, integrated source frames reach the
+  source end; for an underrunning/short deck the render callback marks source
+  end), the deck emits a final progress snapshot, enters `.ended(entryID:)`,
+  freezes its clock at the final media timeline position, emits
+  `.stateChanged(.ended)` and `.ended(entryID:)`, and releases its
+  ring/timeline. Other decks are unaffected.
 
 ### Lifecycle and thread-safety rules
 
@@ -606,13 +692,15 @@ public final class DabDeck {
   function (`DRMixBusRender`) and the lock-free clock publish function. The C
   path takes no locks, allocates nothing, uses fixed stack scratch buffers,
   reads PCM only through SPSC rings with atomic release/acquire indices, reads
-  immutable timeline/schedule pointers atomically, updates render-local gain
-  state only on the render thread, and writes atomic counters/clock anchors.
+  immutable timeline/gain-schedule/rate-schedule pointers atomically,
+  evaluates per-frame gain envelopes and playback-rate steps with fixed FIFO
+  and stack buffers, updates render-local state only on the render thread, and
+  writes atomic counters/media-position/clock anchors.
   It never hops to an actor, task, queue, or dispatch call.
 - **Publication and retirement:** the main actor builds immutable C timelines
-  (ring + base frame) and gain schedules, swaps them into the deck control with
-  release/acquire atomics, and records the previous allocation with the
-  current render generation. The render callback increments that generation at
+  (ring + base frame), gain schedules, and rate schedules, swaps them into
+  the deck control with release/acquire atomics, and records the previous
+  allocation with the current render generation. The render callback increments that generation at
   the start of every render call. Retired allocations are destroyed only after
   the generation advances past the retirement tag (plus mixer/engine stop for
   teardown), so a callback that already loaded an old pointer can finish
@@ -632,8 +720,11 @@ public final class DabDeck {
   deck is buffered (bounded) until it becomes ready.
 
 Known limits of this additive surface: stereo output only; no per-deck
-time-pitch/rate, equalizer, or custom `AVAudioUnit` chains on `DabMixer` (use
-the single-deck `DabPlayer` effects surface or add them in a future ADR);
+equalizer, filter/key-shift, or custom `AVAudioUnit` chains on `DabMixer` (use
+the single-deck `DabPlayer` effects surface or add them in a future ADR); the
+pitch-preserving rate uses the documented WSOLA window/hop/similarity search
+with its bounded synthesis-block audio boundary and quality limits at extreme
+ratios (see ADR 0004); no gradual rate ramps beyond discrete bus-frame steps;
 output-route failure is bus-wide; `.manualRendering` with
 `renderOffline(frames:)` gives deterministic offline output and local-fixture
 tests remain the contract tests, while live-device route validation for the mix
@@ -909,8 +1000,9 @@ The integration sequence and a minimal Swift example are in
   multi-deck surface `DabMixer`, `DabDeck`, `DabMixerDelegate`,
   `DabMixerRenderingMode`, `DabMixerRenderedFrames`,
   `DabMixerRenderingError`, `DeckID`, `DeckState`, `DeckProgress`,
-  `DeckEvent`, `DeckGainPoint`, `DeckGainEnvelope`, and the iOS-only
-  `DabAudioSessionCoordinator`, including their public members. Internal
+  `DeckEvent`, `DeckGainPoint`, `DeckGainEnvelope`, `DeckPlaybackRateRange`,
+  `DeckPlaybackRatePoint`, and the iOS-only `DabAudioSessionCoordinator`,
+  including their public members. Internal
   targets, `Spike/`, tests, and validation notes are not public API.
 - **Version policy:** semantic versioning for SwiftPM source compatibility.
   A major version is required to remove or rename public API or to change
@@ -939,6 +1031,13 @@ The integration sequence and a minimal Swift example are in
   for the multi-deck mixer without changing realtime defaults or any existing
   public member. Because it is additive with existing defaults intact, it is a
   minor (1.3.0) release.
+- **v1.4 additive per-deck playback rate:** `DeckPlaybackRateRange`,
+  `DeckPlaybackRatePoint`, `DabDeck.playbackRate`, `playbackRateSteps`,
+  `setPlaybackRate(_:atBusFrame:)`, `setPlaybackRate(_:atBusTime:)`, and
+  `clearPlaybackRateSchedule()` add pitch-preserving per-deck tempo control with
+  exact shared-bus scheduling without changing any existing public member or
+  rate-`1.0` behavior. Because it is additive with existing defaults intact,
+  it is a minor (1.4.0) release.
 - **v1.0 scope:** MP3 (MPEG Layer III), AAC/M4A, and native FLAC through
   AudioToolbox; local files and fixed-length HTTP Range remote sources;
   sequential ICY streams with metadata snapshots; preloaded gapless linear
@@ -950,9 +1049,11 @@ The integration sequence and a minimal Swift example are in
 - **Non-goals / host-owned:** Ogg Vorbis (deferred per ADR 0002),
   AirPlay 2 protocol or route implementation, custom multichannel/spatial
   rendering, embedded tag/artwork/lyrics/Now Playing, audio-session policy and
-  route-picker UI, crossfade curves/transition policy/beat-aware AutoMix, and
-  persistence/history. The multi-deck mechanism is in DabPlayer; the
-  crossfade/AutoMix policy layer belongs to `DabMix` on top of it. Known
+  route-picker UI, crossfade curves/transition policy/beat matching policy,
+  key shifting, beat-aware AutoMix, and persistence/history. The multi-deck
+  mixing and per-deck pitch-preserving rate mechanisms are in DabPlayer; the
+  beat-matching/crossfade/AutoMix policy layer belongs to `DabMix` on top of
+  them. Known
   validation and fixture limits in
   [`flac-support.md`](flac-support.md),
   [`mp3-compatibility-notes.md`](mp3-compatibility-notes.md), and the hardware

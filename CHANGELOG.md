@@ -5,6 +5,55 @@ this file. Versions follow the semantic-versioning policy in
 [`docs/interface.md`](docs/interface.md); a package release is identified by
 its git tag.
 
+## 1.4.0 - 2026-12-26
+
+### Added
+
+- Additive per-deck pitch-preserving playback rate for `DabMixer`/`DabDeck`:
+  - `DeckPlaybackRateRange` (`0.25...4.0`, `clamp(_:)`; non-finite -> `1.0`,
+    matching `DabPlayer.rate`).
+  - `DeckPlaybackRatePoint` (`busFrame`, clamped `rate`).
+  - `DabDeck.playbackRate`, `DabDeck.playbackRateSteps`,
+    `setPlaybackRate(_:atBusFrame:)`, `setPlaybackRate(_:atBusTime:)`, and
+    `clearPlaybackRateSchedule()`.
+- Rate can be set before `start(atBusFrame:)` so it applies from the deck's
+  first consumed entry frame; multiple scheduled steps form an ascending
+  immutable bus-frame schedule evaluated per output frame inside the render
+  callback (latest due step wins; same frame replaces; past frames apply on
+  the next rendered output frame). Scalar `playbackRate` clears scheduled
+  steps; scheduled steps clear on prepare/load/seek/stop/unload/failure/natural
+  end/release and are retained across pause/resume; scalar persists across
+  prepare/stop/failure/natural end.
+- Streaming per-deck WSOLA time stretch (512-frame Hann window, 256-frame
+  synthesis hop, ±128-frame similarity search, fixed 4096-frame FIFO lookahead)
+  inside the shared C mix callback with no locks, allocations, per-deck
+  engines, or Swift concurrency hops. Rate `1.0` decks retain the exact direct
+  PCM path. Timeline/clock/progress/duration/`renderedFrame` remain
+  media/source values; the media ruler advances at the effective rate per
+  output frame, natural end occurs when the ruler consumes the full entry,
+  deck clock anchors report the effective rate, and the mixed-bus clock
+  remains output-frame based. Audio grain switches for an already-engaged
+  stretcher occur at the next 256-output-frame synthesis block boundary (at
+  most ~5.8 ms at 44.1 kHz, documented internal window), while the media
+  ruler, clock, and scheduled frame boundary are exact.
+- `DabMixer.renderOffline(frames:)` now internally chunks at the engine's
+  4096-frame manual-rendering limit so hosts can request larger offline blocks.
+- Manual-rendering tests covering rate clamp/schedule management, constant
+  rates `0.92`/`1.08`/`0.5`/`2.0` pitch preservation and natural-end timing,
+  exact scheduled restore to `1.0` at a bus frame, past-frame and duplicate
+  step behavior, multiple pre-start steps, deterministic two-deck mixed-rate
+  summing, and pause/seek/stop/unload/release lifecycle under rate `2.0`.
+- Architecture decision
+  [`docs/adr/0004-per-deck-playback-rate.md`](docs/adr/0004-per-deck-playback-rate.md);
+  updated `docs/interface.md`, `README.md`, and `docs/host-integration.md`
+  (v1.4 additive contract).
+
+### Verification baseline
+
+- Local suite: 124 tests executed (9 opt-in hardware tests skipped), 0 failures.
+- `DeckMixerTests` (18 tests) pass in normal and ThreadSanitizer runs.
+- Generic iOS Simulator build (`xcodebuild -scheme DabPlayer ... build`) passes.
+
 ## 1.3.0 - 2026-12-25
 
 ### Added

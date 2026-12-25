@@ -69,6 +69,40 @@ public struct DeckProgress: Sendable, Equatable {
     }
 }
 
+
+/// Supported per-deck pitch-preserving playback-rate range and clamping.
+public enum DeckPlaybackRateRange {
+    /// Minimum supported rate (4x slower, longer output).
+    public static let minimum: Float = 0.25
+    /// Maximum supported rate (4x faster, shorter output).
+    public static let maximum: Float = 4.0
+
+    /// Clamps out-of-range values to `minimum...maximum`; non-finite values
+    /// map to the default `1.0`.
+    public static func clamp(_ rate: Float) -> Float {
+        guard rate.isFinite else { return 1.0 }
+        return min(max(rate, minimum), maximum)
+    }
+}
+
+/// One scheduled playback-rate step for a deck at an absolute mixed-bus
+/// output frame.
+public struct DeckPlaybackRatePoint: Sendable, Equatable {
+    /// Absolute mixed-bus output frame at which `rate` becomes effective.
+    /// Negative frames are clamped to zero.
+    public var busFrame: Int64
+    /// Deck playback rate, clamped to `DeckPlaybackRateRange.minimum...maximum`;
+    /// non-finite values become `1.0`.
+    public var rate: Float
+
+    /// Creates a scheduled rate step. The latest step at or before a rendered
+    /// bus frame wins.
+    public init(busFrame: Int64, rate: Float) {
+        self.busFrame = max(0, busFrame)
+        self.rate = DeckPlaybackRateRange.clamp(rate)
+    }
+}
+
 /// Ordered per-deck events emitted on the main actor through
 /// `DabMixerDelegate`. The delegate callback carries the `DeckID`.
 public enum DeckEvent: Sendable {
