@@ -80,6 +80,7 @@ public final class DabMixer {
     private var retiredTimelines: [(handle: DeckTimelineHandle, generation: UInt64)] = []
     private var retiredSchedules: [(handle: GainScheduleHandle, generation: UInt64)] = []
     private var retiredRateSchedules: [(handle: RateScheduleHandle, generation: UInt64)] = []
+    private var retiredFilterSchedules: [(handle: FilterScheduleHandle, generation: UInt64)] = []
 
     /// Creates a mixer with the given configuration, rendering mode, and deck
     /// limits.
@@ -149,6 +150,7 @@ public final class DabMixer {
         retiredTimelines.removeAll()
         retiredSchedules.removeAll()
         retiredRateSchedules.removeAll()
+        retiredFilterSchedules.removeAll()
         deckStorage.removeAll()
         deckOrder.removeAll()
         slots.removeAll()
@@ -413,6 +415,12 @@ public final class DabMixer {
         purgeRetired()
     }
 
+    func retireFilterSchedule(_ handle: FilterScheduleHandle) {
+        let generation = engine?.renderGeneration ?? 0
+        retiredFilterSchedules.append((handle, generation))
+        purgeRetired()
+    }
+
     private func purgeRetired() {
         let generation = engine?.renderGeneration ?? 0
         retiredTimelines.removeAll { entry in
@@ -422,6 +430,9 @@ public final class DabMixer {
             generation > entry.generation
         }
         retiredRateSchedules.removeAll { entry in
+            generation > entry.generation
+        }
+        retiredFilterSchedules.removeAll { entry in
             generation > entry.generation
         }
     }

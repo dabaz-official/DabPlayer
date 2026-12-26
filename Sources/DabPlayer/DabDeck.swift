@@ -120,6 +120,12 @@ public final class DabDeck {
     /// Scheduled bus-frame playback-rate steps in ascending bus-frame order.
     /// Empty when only scalar `playbackRate` applies.
     public private(set) var playbackRateSteps: [DeckPlaybackRatePoint] = []
+
+    /// Normalized low-pass filter automation points in ascending mixed-bus
+    /// frame order (duplicate frames keep the last supplied point). Empty when
+    /// no schedule is set; a schedule containing only bypass points leaves the
+    /// output sample-exact dry.
+    public private(set) var filterPoints: [DeckFilterPoint] = []
     /// Whether the most recent render buffer for this deck had missing data.
     public var lastRenderUnderrun: Bool {
         control.lastRenderUnderrun
@@ -222,6 +228,7 @@ public final class DabDeck {
     private var managed: DeckManaged?
     private var scheduleHandle: GainScheduleHandle?
     private var rateScheduleHandle: RateScheduleHandle?
+    private var filterScheduleHandle: FilterScheduleHandle?
     private var nextTokenGenerator: UInt64 = 0
     private var terminalTime: TimeInterval = 0
     private var terminalFrame: Int64 = 0
@@ -350,6 +357,7 @@ public final class DabDeck {
         control.setPlaying(false, startBusFrame: 0)
         setScheduleInternal(nil)
         clearRateScheduleInternal()
+        clearFilterScheduleInternal()
         terminalTime = 0
         terminalFrame = 0
         state = .stopped
@@ -379,6 +387,7 @@ public final class DabDeck {
         detachManagedNow()
         setScheduleInternal(nil)
         clearRateScheduleInternal()
+        clearFilterScheduleInternal()
         control.setPlaying(false, startBusFrame: 0)
         terminalTime = 0
         terminalFrame = 0
@@ -432,6 +441,7 @@ public final class DabDeck {
         let clamped = min(max(time, 0), duration)
         let targetFrame = Int64((clamped * sampleRate).rounded())
         clearRateScheduleInternal()
+        clearFilterScheduleInternal()
 
         current.pcmHub.interrupt()
         current.producerTask?.cancel()
@@ -608,6 +618,71 @@ public final class DabDeck {
         }
     }
 
+    // MARK: - Low-pass filter automation
+
+    /// Replaces this deck's low-pass filter automation schedule with `points`.
+    ///
+    /// Points use absolute mixed-bus output frames. The schedule is normalized
+    /// to ascending frame order; duplicate frames keep the last supplied point;
+    /// empty input clears the schedule and returns the deck to exact bypass.
+    /// Between consecutive finite points cutoff interpolates exponentially
+    /// (log-frequency) per output frame; before the first point the deck is
+    /// bypassed; after the last point its state is held. Explicit bypass points
+    /// fade the wet mix out over a bounded smoothing window ending at the
+    /// bypass point and then keep exact dry output; finite runs starting after
+    /// bypass fade the wet mix in over the same window from the first finite
+    /// point. Scheduling before `start(atBusFrame:)` or while playing applies
+    /// at the first rendered frame whose bus frame is at/after the point
+    /// (points already past apply on the next rendered frame).
+    public func setFilterPoints(_ points: [DeckFilterPoint]) {
+        guard !released else { return }
+        if points.isEmpty {
+            clearFilterScheduleInternal()
+            return
+        }
+        let sanitized = points.map { $0.sanitized() }
+        let ordered = sanitized.enumerated().sorted { lhs, rhs in
+            if lhs.element.busFrame != rhs.element.busFrame {
+                return lhs.element.busFrame < rhs.element.busFrame
+            }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+        var normalized: [DeckFilterPoint] = []
+        normalized.reserveCapacity(ordered.count)
+        for point in ordered {
+            if let last = normalized.last, last.busFrame == point.busFrame {
+                normalized[normalized.count - 1] = point
+            } else {
+                normalized.append(point)
+            }
+        }
+        guard let handle = FilterScheduleHandle(points: normalized) else { return }
+        let old = filterScheduleHandle
+        control.setFilterSchedule(handle)
+        filterScheduleHandle = handle
+        filterPoints = normalized
+        if let old {
+            mixer?.retireFilterSchedule(old)
+        }
+    }
+
+    /// Clears the filter schedule and returns the deck to exact bypass from
+    /// the next rendered output frame.
+    public func clearFilterPoints() {
+        guard !released else { return }
+        clearFilterScheduleInternal()
+    }
+
+    private func clearFilterScheduleInternal() {
+        let old = filterScheduleHandle
+        control.setFilterSchedule(nil)
+        filterScheduleHandle = nil
+        filterPoints = []
+        if let old {
+            mixer?.retireFilterSchedule(old)
+        }
+    }
+
     // MARK: - Preparation internals
 
     private func prepareInternal(
@@ -622,6 +697,7 @@ public final class DabDeck {
         let previousEntryID = currentEntry?.id
         cancelManagedForReplacement()
         clearRateScheduleInternal()
+        clearFilterScheduleInternal()
         currentEntry = entry
         duration = 0
         isSeekable = false
@@ -953,6 +1029,7 @@ public final class DabDeck {
         detachManagedNow()
         setScheduleInternal(nil)
         clearRateScheduleInternal()
+        clearFilterScheduleInternal()
         state = .ended(entryID: entryID)
         syncClockFrozen(time: finalTime, duration: duration)
         emit(.progress(finalSnapshot))
@@ -973,6 +1050,7 @@ public final class DabDeck {
             control.setPlaying(false, startBusFrame: 0)
             setScheduleInternal(nil)
             clearRateScheduleInternal()
+            clearFilterScheduleInternal()
             terminalTime = currentTime
             terminalFrame = renderedFrame
             state = .failed(entryID: failedID, error: error)
@@ -1157,6 +1235,7 @@ public final class DabDeck {
         detachManagedNow()
         setScheduleInternal(nil)
         clearRateScheduleInternal()
+        clearFilterScheduleInternal()
         control.setPlaying(false, startBusFrame: 0)
         state = .idle
         currentEntry = nil

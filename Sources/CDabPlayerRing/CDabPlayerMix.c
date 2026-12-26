@@ -13,6 +13,9 @@
 #define DR_STRETCH_SCRATCH (DR_STRETCH_WINDOW + (2u * DR_STRETCH_SEARCH))
 #define DR_PLAYBACK_RATE_MIN 0.25f
 #define DR_PLAYBACK_RATE_MAX 4.0f
+#define DR_FILTER_SMOOTHING_FRAMES 128u
+#define DR_FILTER_CUTOFF_MIN 20.0f
+#define DR_FILTER_CUTOFF_MAX 20000.0f
 #define DR_PI 3.14159265358979323846
 
 struct DRMixTimeline {
@@ -35,6 +38,20 @@ struct DRRateSchedule {
     DRRatePoint points[];
 };
 
+typedef struct {
+    int64_t busFrame;
+    uint32_t isBypassed;
+    double cutoffHz;
+    double logCutoff;
+    int64_t runStartBusFrame;
+    int64_t nextBypassBusFrame;
+} DRFilterPoint;
+
+struct DRFilterSchedule {
+    size_t pointCount;
+    DRFilterPoint points[];
+};
+
 struct DRMixDeck {
     double sampleRate;
     DRPlayerClock *clock;
@@ -45,6 +62,7 @@ struct DRMixDeck {
     _Atomic(DRMixTimeline *) timeline;
     _Atomic(DRGainSchedule *) schedule;
     _Atomic(DRRateSchedule *) rateSchedule;
+    _Atomic(DRFilterSchedule *) filterSchedule;
     _Atomic(uint32_t) scalarGainBits;
     _Atomic(uint32_t) playbackRateBits;
     _Atomic(uint32_t) requestedPlaying;
@@ -98,6 +116,21 @@ struct DRMixDeck {
     float prevTailRawLeft[DR_STRETCH_HOP];
     float prevTailRawRight[DR_STRETCH_HOP];
     double mediaOffset;
+
+    // Render-thread-local low-pass filter state (per channel). Bypassed paths
+    // skip state processing entirely.
+    int filterWasActive;
+    int filterHasCoeffs;
+    double filterLastCutoff;
+    double filterB0;
+    double filterB1;
+    double filterB2;
+    double filterA1;
+    double filterA2;
+    double filterZL1;
+    double filterZL2;
+    double filterZR1;
+    double filterZR2;
 };
 
 struct DRMixBus {
@@ -310,6 +343,78 @@ void DRRateScheduleDestroy(DRRateSchedule *schedule) {
     free(schedule);
 }
 
+DRFilterSchedule *DRFilterScheduleCreate(size_t pointCount) {
+    if (pointCount > SIZE_MAX / sizeof(DRFilterPoint) - sizeof(DRFilterSchedule)) {
+        return NULL;
+    }
+    size_t bytes = sizeof(DRFilterSchedule) + pointCount * sizeof(DRFilterPoint);
+    DRFilterSchedule *schedule = (DRFilterSchedule *)calloc(1, bytes);
+    if (schedule == NULL) {
+        return NULL;
+    }
+    schedule->pointCount = pointCount;
+    return schedule;
+}
+
+void DRFilterScheduleSetPoint(
+    DRFilterSchedule *schedule,
+    size_t index,
+    int64_t busFrame,
+    int isBypassed,
+    float cutoffHz
+) {
+    if (schedule == NULL || index >= schedule->pointCount) {
+        return;
+    }
+    float cutoff = cutoffHz;
+    int bypassed = isBypassed != 0;
+    if (!isfinite(cutoff)) {
+        cutoff = DR_FILTER_CUTOFF_MAX;
+        bypassed = 1;
+    } else if (cutoff < DR_FILTER_CUTOFF_MIN) {
+        cutoff = DR_FILTER_CUTOFF_MIN;
+    } else if (cutoff > DR_FILTER_CUTOFF_MAX) {
+        cutoff = DR_FILTER_CUTOFF_MAX;
+    }
+    DRFilterPoint *point = &schedule->points[index];
+    point->busFrame = busFrame > 0 ? busFrame : 0;
+    point->isBypassed = bypassed ? 1u : 0u;
+    point->cutoffHz = (double)cutoff;
+    point->logCutoff = bypassed ? 0.0 : log((double)cutoff);
+    point->runStartBusFrame = point->busFrame;
+    point->nextBypassBusFrame = -1;
+}
+
+void DRFilterScheduleFinalize(DRFilterSchedule *schedule) {
+    if (schedule == NULL || schedule->pointCount == 0) {
+        return;
+    }
+    int64_t runStart = schedule->points[0].busFrame;
+    for (size_t index = 0; index < schedule->pointCount; ++index) {
+        DRFilterPoint *point = &schedule->points[index];
+        if (point->isBypassed) {
+            continue;
+        }
+        if (index == 0 || schedule->points[index - 1].isBypassed) {
+            runStart = point->busFrame;
+        }
+        point->runStartBusFrame = runStart;
+    }
+    int64_t nextBypass = -1;
+    for (size_t index = schedule->pointCount; index-- > 0;) {
+        DRFilterPoint *point = &schedule->points[index];
+        if (point->isBypassed) {
+            nextBypass = point->busFrame;
+        } else {
+            point->nextBypassBusFrame = nextBypass;
+        }
+    }
+}
+
+void DRFilterScheduleDestroy(DRFilterSchedule *schedule) {
+    free(schedule);
+}
+
 DRMixDeck *DRMixDeckCreate(double sampleRate) {
     DRMixDeck *deck = (DRMixDeck *)calloc(1, sizeof(DRMixDeck));
     if (deck == NULL) {
@@ -339,6 +444,7 @@ DRMixDeck *DRMixDeckCreate(double sampleRate) {
     atomic_init(&deck->timeline, NULL);
     atomic_init(&deck->schedule, NULL);
     atomic_init(&deck->rateSchedule, NULL);
+    atomic_init(&deck->filterSchedule, NULL);
     atomic_init(&deck->scalarGainBits, float_to_bits(1.0f));
     atomic_init(&deck->playbackRateBits, float_to_bits(1.0f));
     atomic_init(&deck->requestedPlaying, 0);
@@ -360,6 +466,18 @@ DRMixDeck *DRMixDeckCreate(double sampleRate) {
     deck->outBlockPos = 0;
     deck->mediaOffset = 0.0;
     deck->lastEffectiveRate = 1.0f;
+    deck->filterWasActive = 0;
+    deck->filterHasCoeffs = 0;
+    deck->filterLastCutoff = 0.0;
+    deck->filterB0 = 1.0;
+    deck->filterB1 = 0.0;
+    deck->filterB2 = 0.0;
+    deck->filterA1 = 0.0;
+    deck->filterA2 = 0.0;
+    deck->filterZL1 = 0.0;
+    deck->filterZL2 = 0.0;
+    deck->filterZR1 = 0.0;
+    deck->filterZR2 = 0.0;
     return deck;
 }
 
@@ -470,6 +588,20 @@ double DRMixDeckMediaPositionFrames(const DRMixDeck *deck) {
     }
     return bits_to_double(
         atomic_load_explicit(&deck->mediaPositionBits, memory_order_acquire)
+    );
+}
+
+DRFilterSchedule *DRMixDeckSetFilterSchedule(
+    DRMixDeck *deck,
+    DRFilterSchedule *schedule
+) {
+    if (deck == NULL) {
+        return NULL;
+    }
+    return atomic_exchange_explicit(
+        &deck->filterSchedule,
+        schedule,
+        memory_order_acq_rel
     );
 }
 
@@ -870,6 +1002,182 @@ static int deck_generate_stretch_block(
     return 1;
 }
 
+// MARK: - Per-deck low-pass filter
+
+static void deck_filter_reset_state(DRMixDeck *deck) {
+    deck->filterWasActive = 0;
+    deck->filterHasCoeffs = 0;
+    deck->filterZL1 = 0.0;
+    deck->filterZL2 = 0.0;
+    deck->filterZR1 = 0.0;
+    deck->filterZR2 = 0.0;
+}
+
+static double deck_filter_clamp_cutoff(double cutoff, double sampleRate) {
+    double maximum = sampleRate * 0.45;
+    if (maximum > (double)DR_FILTER_CUTOFF_MAX) {
+        maximum = (double)DR_FILTER_CUTOFF_MAX;
+    }
+    if (maximum < (double)DR_FILTER_CUTOFF_MIN) {
+        maximum = (double)DR_FILTER_CUTOFF_MIN;
+    }
+    if (!isfinite(cutoff)) {
+        cutoff = maximum;
+    }
+    if (cutoff < (double)DR_FILTER_CUTOFF_MIN) {
+        cutoff = (double)DR_FILTER_CUTOFF_MIN;
+    }
+    if (cutoff > maximum) {
+        cutoff = maximum;
+    }
+    return cutoff;
+}
+
+static void deck_filter_update_coeffs(
+    DRMixDeck *deck,
+    double cutoff,
+    double sampleRate
+) {
+    cutoff = deck_filter_clamp_cutoff(cutoff, sampleRate);
+    if (deck->filterHasCoeffs &&
+        fabs(cutoff - deck->filterLastCutoff) < 1e-6) {
+        return;
+    }
+    double w0 = 2.0 * DR_PI * cutoff / sampleRate;
+    double cosw = cos(w0);
+    double sinw = sin(w0);
+    double q = 0.70710678118654752440;
+    double alpha = sinw / (2.0 * q);
+    double b0 = (1.0 - cosw) * 0.5;
+    double b1 = 1.0 - cosw;
+    double b2 = (1.0 - cosw) * 0.5;
+    double a0 = 1.0 + alpha;
+    double a1 = -2.0 * cosw;
+    double a2 = 1.0 - alpha;
+    deck->filterB0 = b0 / a0;
+    deck->filterB1 = b1 / a0;
+    deck->filterB2 = b2 / a0;
+    deck->filterA1 = a1 / a0;
+    deck->filterA2 = a2 / a0;
+    deck->filterLastCutoff = cutoff;
+    deck->filterHasCoeffs = 1;
+}
+
+static void deck_apply_filter(
+    DRMixDeck *deck,
+    const DRFilterSchedule *schedule,
+    int64_t busFrame,
+    float *sampleLeft,
+    float *sampleRight,
+    double sampleRate
+) {
+    if (schedule == NULL || schedule->pointCount == 0) {
+        if (deck->filterWasActive) {
+            deck_filter_reset_state(deck);
+        }
+        return;
+    }
+    size_t count = schedule->pointCount;
+    size_t low = 0;
+    size_t high = count;
+    while (low < high) {
+        size_t middle = low + (high - low) / 2;
+        if (schedule->points[middle].busFrame <= busFrame) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    if (low == 0) {
+        if (deck->filterWasActive) {
+            deck_filter_reset_state(deck);
+        }
+        return;
+    }
+    size_t active = low - 1;
+    DRFilterPoint point = schedule->points[active];
+    if (point.isBypassed) {
+        if (deck->filterWasActive) {
+            deck_filter_reset_state(deck);
+        }
+        return;
+    }
+    double cutoff = point.cutoffHz;
+    if (active + 1 < count && !schedule->points[active + 1].isBypassed) {
+        DRFilterPoint next = schedule->points[active + 1];
+        int64_t span = next.busFrame - point.busFrame;
+        double t = span > 0
+            ? (double)(busFrame - point.busFrame) / (double)span
+            : 1.0;
+        if (t < 0.0) {
+            t = 0.0;
+        } else if (t > 1.0) {
+            t = 1.0;
+        }
+        double logCutoff = point.logCutoff +
+            (next.logCutoff - point.logCutoff) * t;
+        cutoff = exp(logCutoff);
+    }
+    double wetMix;
+    if (DR_FILTER_SMOOTHING_FRAMES == 0) {
+        wetMix = 1.0;
+    } else {
+        wetMix = (double)(busFrame - point.runStartBusFrame + 1) /
+            (double)DR_FILTER_SMOOTHING_FRAMES;
+        if (wetMix < 0.0) {
+            wetMix = 0.0;
+        } else if (wetMix > 1.0) {
+            wetMix = 1.0;
+        }
+        if (point.nextBypassBusFrame >= 0) {
+            double remaining = (double)(point.nextBypassBusFrame - busFrame);
+            double bypassMix = remaining / (double)DR_FILTER_SMOOTHING_FRAMES;
+            if (bypassMix < 0.0) {
+                bypassMix = 0.0;
+            } else if (bypassMix > 1.0) {
+                bypassMix = 1.0;
+            }
+            if (bypassMix < wetMix) {
+                wetMix = bypassMix;
+            }
+        }
+    }
+    if (wetMix <= 0.0) {
+        if (deck->filterWasActive) {
+            deck_filter_reset_state(deck);
+        }
+        return;
+    }
+    deck->filterWasActive = 1;
+    deck_filter_update_coeffs(deck, cutoff, sampleRate);
+    double dryLeft = (double)(*sampleLeft);
+    double dryRight = (double)(*sampleRight);
+    double wetLeft = deck->filterB0 * dryLeft + deck->filterZL1;
+    deck->filterZL1 = deck->filterB1 * dryLeft -
+        deck->filterA1 * wetLeft + deck->filterZL2;
+    deck->filterZL2 = deck->filterB2 * dryLeft - deck->filterA2 * wetLeft;
+    double wetRight = deck->filterB0 * dryRight + deck->filterZR1;
+    deck->filterZR1 = deck->filterB1 * dryRight -
+        deck->filterA1 * wetRight + deck->filterZR2;
+    deck->filterZR2 = deck->filterB2 * dryRight - deck->filterA2 * wetRight;
+    if (!isfinite(wetLeft) || !isfinite(wetRight)) {
+        deck_filter_reset_state(deck);
+        return;
+    }
+    if (fabs(deck->filterZL1) < 1e-24) deck->filterZL1 = 0.0;
+    if (fabs(deck->filterZL2) < 1e-24) deck->filterZL2 = 0.0;
+    if (fabs(deck->filterZR1) < 1e-24) deck->filterZR1 = 0.0;
+    if (fabs(deck->filterZR2) < 1e-24) deck->filterZR2 = 0.0;
+    double outputLeft = dryLeft + (wetLeft - dryLeft) * wetMix;
+    double outputRight = dryRight + (wetRight - dryRight) * wetMix;
+    if (!isfinite(outputLeft) || !isfinite(outputRight)) {
+        deck_filter_reset_state(deck);
+        return;
+    }
+    *sampleLeft = (float)outputLeft;
+    *sampleRight = (float)outputRight;
+}
+
 // MARK: - Deck rendering
 
 static void render_deck(
@@ -917,6 +1225,7 @@ static void render_deck(
         deck->outBlockPos = 0;
         deck->outBlockCount = 0;
         deck->mediaOffset = 0.0;
+        deck_filter_reset_state(deck);
         atomic_store_explicit(&deck->consuming, 0, memory_order_release);
         atomic_store_explicit(&deck->lastUnderrun, 0, memory_order_relaxed);
         atomic_store_explicit(&deck->naturalEnded, 0, memory_order_release);
@@ -948,6 +1257,10 @@ static void render_deck(
     float scalarRate = sanitize_rate(bits_to_float(playbackRateBits));
     DRRateSchedule *rateSchedule = atomic_load_explicit(
         &deck->rateSchedule,
+        memory_order_acquire
+    );
+    DRFilterSchedule *filterSchedule = atomic_load_explicit(
+        &deck->filterSchedule,
         memory_order_acquire
     );
 
@@ -1144,6 +1457,19 @@ static void render_deck(
             }
             underrun = 1;
             break;
+        }
+
+        if (filterSchedule != NULL) {
+            deck_apply_filter(
+                deck,
+                filterSchedule,
+                busFrame,
+                &sampleLeft,
+                &sampleRight,
+                sampleRate
+            );
+        } else if (deck->filterWasActive) {
+            deck_filter_reset_state(deck);
         }
 
         double mediaFrame = (double)timeline->baseFrame + deck->mediaOffset;

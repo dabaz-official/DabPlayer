@@ -103,6 +103,50 @@ public struct DeckPlaybackRatePoint: Sendable, Equatable {
     }
 }
 
+/// One low-pass filter automation point on a deck's absolute mixed-bus frame
+/// timeline.
+///
+/// A finite point sets the low-pass cutoff in Hz, clamped to `20...20_000`
+/// (the render callback additionally limits cutoff to `min(20_000,
+/// sampleRate * 0.45)`). Non-finite cutoff input maps the point to an explicit
+/// bypass with cutoff stored at `20_000`. Bypass points keep the output
+/// sample-exact dry and use a bounded smooth handoff around schedule
+/// boundaries.
+public struct DeckFilterPoint: Sendable, Equatable {
+    /// Absolute mixed-bus output frame at which this point applies. Negative
+    /// values are clamped to zero.
+    public var busFrame: Int64
+    /// Whether the filter is explicitly bypassed from this point.
+    public var isBypassed: Bool
+    /// Low-pass cutoff in Hz, clamped to `20...20_000`; non-finite input maps
+    /// to bypass and stores `20_000`.
+    public var cutoffHz: Float
+
+    /// Creates a filter automation point.
+    public init(
+        busFrame: Int64,
+        isBypassed: Bool = false,
+        cutoffHz: Float
+    ) {
+        self.busFrame = max(0, busFrame)
+        if cutoffHz.isFinite {
+            self.isBypassed = isBypassed
+            self.cutoffHz = min(max(cutoffHz, 20), 20_000)
+        } else {
+            self.isBypassed = true
+            self.cutoffHz = 20_000
+        }
+    }
+
+    func sanitized() -> DeckFilterPoint {
+        DeckFilterPoint(
+            busFrame: busFrame,
+            isBypassed: isBypassed,
+            cutoffHz: cutoffHz
+        )
+    }
+}
+
 /// Ordered per-deck events emitted on the main actor through
 /// `DabMixerDelegate`. The delegate callback carries the `DeckID`.
 public enum DeckEvent: Sendable {

@@ -5,6 +5,70 @@ this file. Versions follow the semantic-versioning policy in
 [`docs/interface.md`](docs/interface.md); a package release is identified by
 its git tag.
 
+## 1.7.0 - 2026-12-26
+
+### Added
+
+- Additive per-deck low-pass filter automation on the shared `DabMixer` /
+  `DabDeck` surface (DabMix Milestone 4B capability prerequisite):
+  - `DeckFilterPoint` (`busFrame`, `isBypassed`, `cutoffHz`; negative
+    `busFrame` clamps to zero, finite cutoff clamps to `20...20_000` Hz,
+    non-finite cutoff maps to explicit bypass with stored cutoff `20_000`).
+  - `@MainActor DabDeck.filterPoints` read-only normalized schedule view,
+    `setFilterPoints(_:)` replacement/clear operation, and
+    `clearFilterPoints()`.
+  - Immutable C `DRFilterSchedule` published via atomic release/acquire swap
+    with render-generation retirement, matching gain/rate schedules. Points
+    normalize to ascending absolute mixed-bus frames; duplicate frames keep
+    the last supplied point; past frames apply from the next rendered output
+    frame.
+- DSP and schedule semantics:
+  - Independent stereo 2-pole Butterworth-like low-pass biquad per deck
+    (`Q = 1/sqrt(2)`, unity DC gain, no resonance/boost), shared per-frame
+    cutoff, independent left/right transposed Direct Form II state in double
+    precision. Render-time cutoff additionally clamps to
+    `min(20_000, sampleRate * 0.45)`.
+  - Exact dry bypass default before first point, on explicit bypass points,
+    and whenever no schedule is set; bypassed frames skip filter state
+    processing and preserve the existing direct/WSOLA output path
+    sample-exactly.
+  - Between consecutive finite points cutoff interpolates exponentially
+    (log-frequency) per output frame; after the last finite point cutoff is
+    held. Fixed 128-output-frame wet/dry boundary smoothing fades finite runs
+    in after bypass (`1/128` -> `1.0`) and out into a bypass point
+    (`(bypassFrame - busFrame) / 128` -> exact dry at the bypass frame).
+  - Filtering runs per deck/channel after PCM/WSOLA playback-rate processing
+    and before gain envelope/scalar/declick gain and bus sum; `DabMixer.volume`
+    remains post-sum master gain. Filtering does not alter media timeline,
+    `currentTime`/`renderedFrame`/`duration`/clocks/progress/events, natural
+    end, gain envelopes, or rate schedules, and works at rate `1.0` and
+    non-unit WSOLA rates.
+  - Schedule retained across pause/resume; cleared on explicit clear, empty
+    `setFilterPoints([])`, prepare/load, seek, stop, unload, terminal failure,
+    natural end, release, and slot reuse; filter state resets on timeline
+    replacement/inactive segments. Filter and rate schedules are independent.
+  - Render callback remains lock-free, allocation-free, and free of actor/
+    Objective-C hops; fixed filter state lives in the deck control block.
+- New `DeckFilterTests` suite (11 tests) covering point sanitization/clamping,
+  no-schedule and bypass sample-exactness at unit and non-unit rates, clear
+  exactness, stereo independence and fixed-cutoff reference response,
+  low-pass attenuation and monotonic click-free log sweep, schedule
+  interpolation/bypass/mid-callback boundaries, duplicate/past replacement,
+  scheduled future `start(atBusFrame:)` with gain-envelope ordering,
+  rate/filter coexistence, other-deck/master-volume isolation, and full
+  pause/resume/seek/stop/unload/prepare/failure/natural-end/release/slot-reuse
+  lifecycle. `Scripts/verify.sh` ThreadSanitizer filter now includes
+  `DeckFilterTests`.
+- ADR [`docs/adr/0007-per-deck-low-pass-filter.md`](docs/adr/0007-per-deck-low-pass-filter.md)
+  and v1.7 interface/README/host-integration documentation updates. Single-deck
+  `DabPlayer` API and behavior are unchanged.
+
+### Verification baseline
+
+- Local suite: 148 tests executed (9 opt-in hardware tests skipped), 0 failures.
+- `DeckFilterTests` (11 tests) pass in normal and ThreadSanitizer runs.
+- Generic iOS Simulator build passes.
+
 ## 1.6.0 - 2026-12-26
 
 ### Added

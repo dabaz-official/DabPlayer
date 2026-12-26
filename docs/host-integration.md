@@ -1,6 +1,6 @@
 # Host Integration Guide
 
-- **Applies to:** DabPlayer v1.6 additive public API contract
+- **Applies to:** DabPlayer v1.7 additive public API contract
   ([`interface.md`](interface.md), [`CHANGELOG.md`](../CHANGELOG.md))
 - **Audience:** host apps such as DabMusic integrating the Swift package
 
@@ -170,19 +170,36 @@ Typical crossfade scheduling uses the mechanism only, not policy:
    output frames. The audio grain boundary for a mid-play rate step is at the
    next 256-output-frame WSOLA block (documented short internal window); the
    timeline/clock boundary is exact.
-5. Adjust/clear envelopes or scalar `gain` during playback; scalar updates and
-   start/pause/stop use the configured declick ramp, while an explicit envelope
-   active at start is applied sample-exactly so your curve owns the fade.
-6. `stop()` a deck for a click-free declick exit (keeping the deck reusable),
+5. For Milestone 4B-style filter sweeps, publish per-deck low-pass points on
+   absolute mixed-bus frames with `setFilterPoints(_:)`: e.g. outgoing
+   `DeckFilterPoint(busFrame: start, cutoffHz: 18_000)` down to `300` Hz at the
+   fade end, incoming `300` Hz up to `18_000` Hz, then an explicit
+   `isBypassed: true` point to return to exact dry. Cutoff interpolates
+   log-frequency per output frame; a finite run starting after bypass ramps
+   wet mix in over 128 output frames, and a run ending at bypass fades wet mix
+   out over 128 frames and is exact dry at the bypass point. Before the first
+   point is exact bypass. `filterPoints` exposes the normalized schedule;
+   `clearFilterPoints()` (or empty `setFilterPoints([])`) returns exact dry
+   from the next rendered frame. Schedules may be set before
+   `start(atBusFrame:)` or while playing; they persist across pause/resume and
+   clear on prepare/seek/stop/unload/failure/natural end/release. They are
+   independent of `playbackRate` and gain envelopes.
+6. Adjust/clear envelopes, filters, or scalar `gain` during playback; scalar
+   updates and start/pause/stop use the configured declick ramp, while an
+   explicit envelope active at start is applied sample-exactly so your curve
+   owns the fade. `clearFilterPoints()` is a hard clear; schedule a bypass
+   point for a click-free exit.
+7. `stop()` a deck for a click-free declick exit (keeping the deck reusable),
    or `release()`/`removeDeck(_:)` for immediate teardown and slot reuse.
 
 See [`interface.md`](interface.md#multi-deck-mixer-and-output-bus) for the full
 public declarations, event ordering, gain/envelope semantics, lifecycle, and
 real-time thread-safety rules, and
-[`adr/0003-multi-deck-mixer.md`](adr/0003-multi-deck-mixer.md) and
-[`adr/0004-per-deck-playback-rate.md`](adr/0004-per-deck-playback-rate.md) for
-the design decisions. Crossfade curves, beat-matching planning, transition
-policy, and AutoMix remain outside DabPlayer.
+[`adr/0003-multi-deck-mixer.md`](adr/0003-multi-deck-mixer.md),
+[`adr/0004-per-deck-playback-rate.md`](adr/0004-per-deck-playback-rate.md), and
+[`adr/0007-per-deck-low-pass-filter.md`](adr/0007-per-deck-low-pass-filter.md)
+for the design decisions. Crossfade curves, beat-matching planning, filter
+planning, transition policy, and AutoMix remain outside DabPlayer.
 
 ## Decoded PCM for host analysis
 

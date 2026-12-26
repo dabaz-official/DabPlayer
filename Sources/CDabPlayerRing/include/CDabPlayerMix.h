@@ -18,6 +18,7 @@ typedef struct DRMixDeck DRMixDeck;
 typedef struct DRMixTimeline DRMixTimeline;
 typedef struct DRGainSchedule DRGainSchedule;
 typedef struct DRRateSchedule DRRateSchedule;
+typedef struct DRFilterSchedule DRFilterSchedule;
 
 typedef struct {
     int64_t frame;
@@ -73,6 +74,22 @@ void DRRateScheduleSetPoint(
 );
 void DRRateScheduleDestroy(DRRateSchedule *schedule);
 
+/// Sorted immutable per-deck low-pass filter automation schedule keyed by
+/// absolute mixed-bus output frame. Each point is either an explicit bypass
+/// with a short internal wet/dry smoothing window or a finite cutoff in Hz.
+/// Set points in ascending busFrame order, then call Finalize once before
+/// publishing the schedule to a render callback.
+DRFilterSchedule *DRFilterScheduleCreate(size_t pointCount);
+void DRFilterScheduleSetPoint(
+    DRFilterSchedule *schedule,
+    size_t index,
+    int64_t busFrame,
+    int isBypassed,
+    float cutoffHz
+);
+void DRFilterScheduleFinalize(DRFilterSchedule *schedule);
+void DRFilterScheduleDestroy(DRFilterSchedule *schedule);
+
 DRMixDeck *DRMixDeckCreate(double sampleRate);
 void DRMixDeckDestroy(DRMixDeck *deck);
 DRPlayerClock *DRMixDeckClock(const DRMixDeck *deck);
@@ -105,6 +122,12 @@ void DRMixDeckSetPlaybackRate(DRMixDeck *deck, float rate);
 DRRateSchedule *DRMixDeckSetRateSchedule(
     DRMixDeck *deck,
     DRRateSchedule *schedule
+);
+/// Publishes an immutable bus-frame filter schedule (or NULL for exact
+/// bypass). Returns the previous schedule pointer for safe retirement.
+DRFilterSchedule *DRMixDeckSetFilterSchedule(
+    DRMixDeck *deck,
+    DRFilterSchedule *schedule
 );
 /// Media/source timeline position in frames relative to the current ring
 /// anchor, updated lock-free by the render callback.

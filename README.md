@@ -5,7 +5,7 @@ the path from a remote or local audio resource to decoded PCM and speaker
 output; catalog, metadata, queue policy, persistence, and UI stay in the host
 app.
 
-> **Status:** v1.6 additive public API contract (see
+> **Status:** v1.7 additive public API contract (see
 > [`CHANGELOG.md`](CHANGELOG.md) and the versioning policy in
 > [`docs/interface.md`](docs/interface.md)). The production package at the
 > repository root implements the single-entry core — local/remote MP3, AAC/M4A,
@@ -22,7 +22,8 @@ app.
 > audible time), the additive multi-deck `DabMixer`/`DabDeck` shared-engine mix
 > bus with silent prewarm, frame-aligned starts, per-deck clocks/events,
 > sample-level gain envelopes, per-deck pitch-preserving playback rate with
-> shared-bus frame scheduling, public offline manual rendering for
+> shared-bus frame scheduling, per-deck low-pass filter automation with
+> bus-frame schedules, public offline manual rendering for
 > deterministic stereo output, an optional off-render decoded PCM reader for
 > host analysis (with active/prefetched producer reuse, full-entry prefetched
 > analysis-ahead spooling, and source finiteness/duration preflight), and an
@@ -43,8 +44,10 @@ DabPlayer owns:
 - gapless playback, including encoder-delay and padding trimming
 - a linear playback queue with just-in-time next-track preloading
 - a shared-engine multi-deck mix bus with silent prewarm, frame-aligned starts,
-  per-deck state/clocks/errors, sample-level per-deck gain envelopes, and
-  per-deck pitch-preserving playback rate with exact bus-frame scheduling
+  per-deck state/clocks/errors, sample-level per-deck gain envelopes,
+  per-deck pitch-preserving playback rate with exact bus-frame scheduling, and
+  per-deck low-pass filter automation with exact bypass and bus-frame
+  schedules
 - an optional decoded PCM reader (`DabPCMReader`) that reuses active/prefetched
   producer decode/network work or decodes standalone entries for off-render
   host analysis, with bounded buffers, mono/stereo Float32 chunks, media
@@ -81,15 +84,15 @@ DabPlayer (single-deck):
   network buffer -> demuxer -> decoder -> PCM ring buffer -> AVAudioEngine
 
 DabMixer (multi-deck, additive):
-  Deck A: resolver -> decoder -> ring -> gains/envelope --\
-  Deck B: resolver -> decoder -> ring -> gains/envelope ---+-> one mix bus
-  Deck N: ...                                              |   (C RT mix)
-                                                           v
-                                                  AVAudioEngine + output
+  Deck A: resolver -> decoder -> ring -> filter/gain/env --\
+  Deck B: resolver -> decoder -> ring -> filter/gain/env ---+-> one mix bus
+  Deck N: ...                                               |   (C RT mix)
+                                                            v
+                                                   AVAudioEngine + output
 
                       main-actor facades
              DabPlayer: transport | queue | state | events
-             DabMixer:  decks | mix bus | clocks | gain | events
+             DabMixer:  decks | mix bus | clocks | gain | filter | events
 ```
 
 - **Deck** is the playback channel abstraction. `DabPlayer` remains the
@@ -204,6 +207,14 @@ incoming.setGainEnvelope(DeckGainEnvelope(points: [
 ]))
 incoming.playbackRate = 0.92 // optional pitch-preserving tempo match
 incoming.setPlaybackRate(1.0, atBusFrame: endBusFrame) // exact restore step
+// Optional per-deck low-pass sweep on absolute mixed-bus frames; cutoff
+// interpolates log-frequency and bypass is exact. The trailing bypass point
+// fades to dry over the fixed 128-frame boundary window after the transition.
+incoming.setFilterPoints([
+    DeckFilterPoint(busFrame: startFrame, cutoffHz: 300),
+    DeckFilterPoint(busFrame: endBusFrame, cutoffHz: 18_000),
+    DeckFilterPoint(busFrame: endBusFrame + 128, isBypassed: true, cutoffHz: 18_000)
+])
 incoming.start(atBusFrame: startFrame)
 ```
 
@@ -220,14 +231,20 @@ allocation, or actor hops. Per-deck `playbackRate` is pitch-preserving (WSOLA
 time stretch inside the shared mix callback, `0.25...4.0`, default `1.0`);
 timeline/clock/progress/natural-end remain media/source values, while
 `start(atBusFrame:)` and scheduled rate steps use the shared mixed-bus output
-frame coordinate. See
+frame coordinate. `setFilterPoints(_:)` adds an independent per-deck stereo
+low-pass biquad with default exact bypass, exponential cutoff interpolation,
+and a fixed 128-frame engage/bypass smoothing window; filter points also use
+absolute mixed-bus frames and are cleared by prepare/seek/stop/unload/end/
+failure/release (pause/resume retains them). See
 [`docs/interface.md`](docs/interface.md#multi-deck-mixer-and-output-bus),
-[`docs/adr/0003-multi-deck-mixer.md`](docs/adr/0003-multi-deck-mixer.md), and
-[`docs/adr/0004-per-deck-playback-rate.md`](docs/adr/0004-per-deck-playback-rate.md).
+[`docs/adr/0003-multi-deck-mixer.md`](docs/adr/0003-multi-deck-mixer.md),
+[`docs/adr/0004-per-deck-playback-rate.md`](docs/adr/0004-per-deck-playback-rate.md),
+and
+[`docs/adr/0007-per-deck-low-pass-filter.md`](docs/adr/0007-per-deck-low-pass-filter.md).
 
 ## Documents
 
-- [`docs/interface.md`](docs/interface.md) — v1.2 public API contract,
+- [`docs/interface.md`](docs/interface.md) — v1.7 public API contract,
   behavior, lifecycle/thread-safety rules, and version policy
 - [`docs/host-integration.md`](docs/host-integration.md) — host setup,
   transport/event handling, and ownership boundaries
@@ -266,6 +283,9 @@ frame coordinate. See
 - [`docs/adr/0006-full-entry-pcm-analysis-reuse.md`](docs/adr/0006-full-entry-pcm-analysis-reuse.md) —
   architecture decision: full-entry prefetched analysis-ahead spooling and
   source finiteness/duration preflight
+- [`docs/adr/0007-per-deck-low-pass-filter.md`](docs/adr/0007-per-deck-low-pass-filter.md) —
+  architecture decision: per-deck stereo low-pass filter automation with
+  absolute mixed-bus-frame schedules and exact bypass
 - [`docs/design-review-risks.md`](docs/design-review-risks.md) — risks and
   clarifications to settle during Phase 0
 - [`AGENTS.md`](AGENTS.md) — project contract, pins, commands, and gates
@@ -273,8 +293,8 @@ frame coordinate. See
 ## Verification
 
 Run the full local verification pipeline on this Mac (macOS build + tests,
-lock-free ring/router and facade concurrency ThreadSanitizer, and generic iOS
-Simulator compile):
+lock-free ring/router, facade concurrency, and deck mixer/filter
+ThreadSanitizer, and generic iOS Simulator compile):
 
 ```sh
 ./Scripts/verify.sh
@@ -306,7 +326,8 @@ device and is not part of the CI suite:
 4. **Multi-deck mechanism & DabMix** — `DabPlayer` now provides the additive
    shared-engine `DabMixer`/`DabDeck` bus, silent prewarm, frame-aligned
    starts, per-deck clocks/events, sample-level gain envelopes,
-   pitch-preserving per-deck playback rate with bus-frame scheduling, and the
+   pitch-preserving per-deck playback rate with bus-frame scheduling,
+   per-deck low-pass filter automation with bus-frame schedules, and the
    optional decoded PCM reader (`DabPCMReader`) for host analysis. The separate
    `DabMix` package builds track analysis, dual-deck crossfade curves,
    beat-matched transition policy, and later AutoMix research on top of it.

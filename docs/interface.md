@@ -1,6 +1,6 @@
 # DabPlayer Interface Contract
 
-> **Status:** v1.6 additive public API contract (see
+> **Status:** v1.7 additive public API contract (see
 > [`CHANGELOG.md`](../CHANGELOG.md)). The single-entry core, preloaded gapless
 > linear queue transitions, bounded byte-range MP3 seek (CBR/VBR,
 > matching-rate and resampled output), sequential ICY HTTP streaming with
@@ -8,7 +8,8 @@
 > built-in parametric equalizer, custom effect units, mixed-output audio tap,
 > the audio-clock-driven `PlayerClock` timeline, the additive multi-deck
 > `DabMixer` / `DabDeck` output-mix API with per-frame gain envelopes,
-> per-deck pitch-preserving playback rate with bus-frame scheduling, public
+> per-deck pitch-preserving playback rate with bus-frame scheduling, per-deck
+> low-pass filter automation with bus-frame schedules, public
 > offline manual rendering, the optional decoded PCM reader for host
 > analysis (with full-entry prefetched reuse and source preflight), and the
 > iOS interruption/route-change coordinator are implemented. Public Swift spelling and defaults are covered
@@ -380,6 +381,17 @@ public struct DeckPlaybackRatePoint: Sendable, Equatable {
     public init(busFrame: Int64, rate: Float)
 }
 
+public struct DeckFilterPoint: Sendable, Equatable {
+    public var busFrame: Int64          // absolute mixed-bus output frame
+    public var isBypassed: Bool         // explicit dry bypass from this frame
+    public var cutoffHz: Float          // clamped 20...20_000; non-finite -> bypass
+    public init(
+        busFrame: Int64,
+        isBypassed: Bool = false,
+        cutoffHz: Float
+    )
+}
+
 @MainActor
 public protocol DabMixerDelegate: AnyObject {
     func dabMixer(_ mixer: DabMixer, deckID: DeckID, didEmit event: DeckEvent)
@@ -430,6 +442,7 @@ public final class DabDeck {
     public private(set) var gainEnvelope: DeckGainEnvelope?
     public var playbackRate: Float       // scalar pitch-preserving rate 0.25...4
     public private(set) var playbackRateSteps: [DeckPlaybackRatePoint]
+    public private(set) var filterPoints: [DeckFilterPoint]
     public var lastRenderUnderrun: Bool { get }
 
     public var currentTime: TimeInterval { get }
@@ -459,6 +472,8 @@ public final class DabDeck {
     public func setPlaybackRate(_ rate: Float, atBusFrame frame: Int64)
     public func setPlaybackRate(_ rate: Float, atBusTime time: TimeInterval)
     public func clearPlaybackRateSchedule()
+    public func setFilterPoints(_ points: [DeckFilterPoint])
+    public func clearFilterPoints()
 }
 ```
 
@@ -633,6 +648,76 @@ public final class DabDeck {
   enough FIFO/ring lookahead reports the normal buffering/underrun state and
   resumes from the frozen media ruler.
 
+### Per-deck low-pass filter automation
+
+- **Low-pass response:** each deck can apply an independent stereo low-pass
+  filter with exact bypass by default. The filter is a stable 2-pole
+  Butterworth-like biquad (`Q = 1/sqrt(2)`, unity DC gain, no resonance or
+  boost) with one shared per-frame cutoff and independent left/right state
+  (transposed Direct Form II, double precision). There is no high-pass, shelf,
+  boost, multiband EQ, or Q control. Cutoff is clamped to `20...20_000` Hz and
+  additionally to `min(20_000, sampleRate * 0.45)` in the render callback.
+- **Public points and schedule:** `DeckFilterPoint` carries an absolute
+  mixed-bus output `busFrame` (negative clamps to zero), an explicit
+  `isBypassed` flag (default `false`), and `cutoffHz` (finite values clamp to
+  `20...20_000`; non-finite input maps the point to explicit bypass and stores
+  `20_000`). `DabDeck.setFilterPoints(_:)` sanitizes points, normalizes them
+  to ascending `busFrame` order (duplicate frames keep the last supplied
+  point), and publishes an immutable C filter schedule; `filterPoints` is the
+  read-only normalized view. Empty points clears the schedule. Setting a
+  schedule replaces any previous one; a point whose frame is already in the
+  past applies from the next rendered output frame, and a schedule published
+  while a render callback is in flight takes effect on the following callback.
+  Schedules can be set while loading, ready, or paused before
+  `start(atBusFrame:)`, and while a deck is already playing.
+- **Schedule evaluation:** the render callback evaluates the immutable
+  schedule at every output frame from the absolute mixed-bus frame (no
+  main-thread timer or per-frame host callback):
+  - Before the first point: exact dry bypass.
+  - Between consecutive finite points: cutoff interpolates exponentially
+    (log-frequency), `f(t) = exp(ln f0 + (ln f1 - ln f0) * t)` with `t`
+    clamped to `0...1`.
+  - After the last finite point: cutoff is held. An explicit bypass point
+    keeps the deck in exact dry bypass from its frame onward until a later
+    finite point. A schedule containing only bypass points leaves output
+    sample-exact dry.
+  - Boundary smoothing uses a fixed 128-output-frame linear wet/dry mix
+    window: a finite run starting after bypass ramps wet mix from `1/128` at
+    its first frame to `1.0` at the 128th frame, and a finite run ending at a
+    bypass point fades as `(bypassFrame - busFrame) / 128` to exact dry at the
+    bypass frame (the smaller mix wins if runs are closer than 128 frames).
+    Explicit bypass and all frames before the first finite point avoid filter
+    state processing and preserve the exact dry path.
+- **Signal path and timeline:** filtering applies per deck/channel after PCM
+  read or WSOLA playback-rate processing and before that deck's gain
+  envelope/scalar/declick gain and bus sum; `DabMixer.volume` remains a
+  post-sum master gain. Filter schedules use absolute mixed-bus frames and are
+  independent of deck playback rate; works at rate `1.0` and non-unit WSOLA
+  rates without changing media timeline, `currentTime`/`renderedFrame`/
+  `duration`/clocks/progress/events, natural end, gain envelopes, or rate
+  schedules. Filtering one deck leaves other decks untouched.
+- **Lifecycle and coexistence:** the schedule is retained across
+  pause/resume (state freezes while not consuming and continues on resume; a
+  declick pause tail keeps filtering). The schedule and filter state clear on
+  `clearFilterPoints()`, empty `setFilterPoints([])`, `prepare`/`load`,
+  `seek(to:)`, `stop()`, `unload()`, terminal failure, natural end, and
+  `release()`; slot reuse starts bypassed. Filter state is reset whenever the
+  deck timeline is replaced and whenever a segment is inactive/bypassed.
+  `clearFilterPoints()` returns to sample-exact dry from the next rendered
+  frame without a fade; schedule a bypass point for a click-free exit.
+  Playback-rate updates/schedules and filter updates/schedules are independent
+  (changing rate or clearing rate steps does not clear filter automation, and
+  vice versa).
+- **Realtime safety:** the main actor publishes the immutable schedule via
+  atomic release/acquire swap with render-generation retirement like gain/rate
+  schedules. The render callback takes no locks, allocates nothing, calls no
+  Objective-C/actor code, and keeps fixed per-deck/channel filter state in the
+  control block. Biquad coefficients are recomputed only when the scheduled
+  cutoff changes (constant-cutoff segments recompute once); sweeps use
+  deterministic `exp`/`cos`/`sin` math. The C implementation and
+  exact boundaries are recorded in
+  [`adr/0007-per-deck-low-pass-filter.md`](adr/0007-per-deck-low-pass-filter.md).
+
 ### Deck state, timing, clocks, and events
 
 - **Live frame reads:** `DabDeck.currentTime`/`renderedTime`/`renderedFrame`
@@ -686,22 +771,24 @@ public final class DabDeck {
 - **Isolation:** `DabMixer`, `DabDeck`, and `DabMixerDelegate` are
   `@MainActor`. Transport/control calls are synchronous requests from the main
   actor; `DeckID`, `DeckState`, `DeckProgress`, `DeckEvent`, `DeckGainPoint`,
-  and `DeckGainEnvelope` are `Sendable` value types. Producer resolution and
+  `DeckGainEnvelope`, `DeckPlaybackRatePoint`, and `DeckFilterPoint` are
+  `Sendable` value types. Producer resolution and
   decoding run on detached background tasks per deck; `PlaybackProducer`
   reports through main-actor events keyed by a per-deck generation token.
 - **Render thread:** the `AVAudioSourceNode` pull block calls only the C mix
   function (`DRMixBusRender`) and the lock-free clock publish function. The C
   path takes no locks, allocates nothing, uses fixed stack scratch buffers,
   reads PCM only through SPSC rings with atomic release/acquire indices, reads
-  immutable timeline/gain-schedule/rate-schedule pointers atomically,
-  evaluates per-frame gain envelopes and playback-rate steps with fixed FIFO
-  and stack buffers, updates render-local state only on the render thread, and
-  writes atomic counters/media-position/clock anchors.
+  immutable timeline/gain-schedule/rate-schedule/filter-schedule pointers
+  atomically, evaluates per-frame gain envelopes, playback-rate steps, and
+  low-pass filter schedules with fixed FIFO/stack buffers and fixed deck filter
+  state, updates render-local state only on the render thread, and writes
+  atomic counters/media-position/clock anchors.
   It never hops to an actor, task, queue, or dispatch call.
 - **Publication and retirement:** the main actor builds immutable C timelines
-  (ring + base frame), gain schedules, and rate schedules, swaps them into
-  the deck control with release/acquire atomics, and records the previous
-  allocation with the current render generation. The render callback increments that generation at
+  (ring + base frame), gain schedules, rate schedules, and filter schedules,
+  swaps them into the deck control with release/acquire atomics, and records
+  the previous allocation with the current render generation. The render callback increments that generation at
   the start of every render call. Retired allocations are destroyed only after
   the generation advances past the retirement tag (plus mixer/engine stop for
   teardown), so a callback that already loaded an old pointer can finish
@@ -720,16 +807,21 @@ public final class DabDeck {
   transitions are declicked as documented above. ICY metadata for a loading
   deck is buffered (bounded) until it becomes ready.
 
-Known limits of this additive surface: stereo output only; no per-deck
-equalizer, filter/key-shift, or custom `AVAudioUnit` chains on `DabMixer` (use
-the single-deck `DabPlayer` effects surface or add them in a future ADR); the
-pitch-preserving rate uses the documented WSOLA window/hop/similarity search
-with its bounded synthesis-block audio boundary and quality limits at extreme
-ratios (see ADR 0004); no gradual rate ramps beyond discrete bus-frame steps;
-output-route failure is bus-wide; `.manualRendering` with
-`renderOffline(frames:)` gives deterministic offline output and local-fixture
-tests remain the contract tests, while live-device route validation for the mix
-graph remains a hardware validation item like the single-deck engine.
+Known limits of this additive surface: stereo output only; per-deck DSP is a
+single fixed-slope 2-pole low-pass filter automation with shared cutoff and no
+resonance/Q control (no arbitrary per-deck equalizer bands, shelves/boosts,
+key-shift, or custom `AVAudioUnit` chains on `DabMixer`; use the single-deck
+`DabPlayer` effects surface or add a future ADR); replacing an active finite
+filter schedule with a different cutoff changes coefficients on the next
+rendered callback with continuous filter state but no extra parameter ramp
+beyond the documented engage/bypass window; the pitch-preserving rate uses the
+documented WSOLA window/hop/similarity search with its bounded synthesis-block
+audio boundary and quality limits at extreme ratios (see ADR 0004); no gradual
+rate ramps beyond discrete bus-frame steps; output-route failure is bus-wide;
+`.manualRendering` with `renderOffline(frames:)` gives deterministic offline
+output and local-fixture tests remain the contract tests, while live-device
+route validation for the mix graph remains a hardware validation item like the
+single-deck engine.
 
 ## Decoded PCM reader for host analysis
 
@@ -1270,7 +1362,8 @@ The integration sequence and a minimal Swift example are in
   `DabMixerRenderingMode`, `DabMixerRenderedFrames`,
   `DabMixerRenderingError`, `DeckID`, `DeckState`, `DeckProgress`,
   `DeckEvent`, `DeckGainPoint`, `DeckGainEnvelope`, `DeckPlaybackRateRange`,
-  `DeckPlaybackRatePoint`, `DabPCMReader`, `DabPCMReaderOptions`,
+  `DeckPlaybackRatePoint`, `DeckFilterPoint`, `DabPCMReader`,
+  `DabPCMReaderOptions`,
   `DabPCMChannelLayout`, `DabPCMReaderMode`, `DabPCMSourceInfo`,
   `DabPCMChunk`, `DabPCMReaderError`, and the iOS-only
   `DabAudioSessionCoordinator`, including their public members. Internal
@@ -1326,6 +1419,14 @@ The integration sequence and a minimal Swift example are in
   preflight, without changing existing `.playbackWindow` defaults or any
   playback behavior. Because it is additive with existing defaults intact,
   it is a minor (1.6.0) release.
+- **v1.7 additive per-deck low-pass filter automation:** `DeckFilterPoint`,
+  `DabDeck.filterPoints`, `DabDeck.setFilterPoints(_:)`, and
+  `DabDeck.clearFilterPoints()` add an opt-in per-deck stereo low-pass filter
+  with immutable absolute mixed-bus-frame automation schedules, default exact
+  bypass, and fixed 128-frame engage/bypass smoothing without changing any
+  existing public member, default, playback, timing, gain, rate, or single-deck
+  behavior. Because it is additive with existing defaults intact, it is a
+  minor (1.7.0) release.
 - **v1.0 scope:** MP3 (MPEG Layer III), AAC/M4A, and native FLAC through
   AudioToolbox; local files and fixed-length HTTP Range remote sources;
   sequential ICY streams with metadata snapshots; preloaded gapless linear

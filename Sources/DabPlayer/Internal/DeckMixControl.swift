@@ -68,6 +68,36 @@ final class RateScheduleHandle: @unchecked Sendable {
     }
 }
 
+/// Swift owner for an immutable C low-pass filter schedule.
+final class FilterScheduleHandle: @unchecked Sendable {
+    let handle: OpaquePointer
+    let points: [DeckFilterPoint]
+
+    init?(points: [DeckFilterPoint]) {
+        guard !points.isEmpty,
+              let handle = DRFilterScheduleCreate(points.count)
+        else {
+            return nil
+        }
+        for (index, point) in points.enumerated() {
+            DRFilterScheduleSetPoint(
+                handle,
+                index,
+                point.busFrame,
+                point.isBypassed ? 1 : 0,
+                point.cutoffHz
+            )
+        }
+        DRFilterScheduleFinalize(handle)
+        self.handle = handle
+        self.points = points
+    }
+
+    deinit {
+        DRFilterScheduleDestroy(handle)
+    }
+}
+
 /// Swift owner for one C deck control block.
 final class DeckMixControl: @unchecked Sendable {
     let handle: OpaquePointer
@@ -111,6 +141,10 @@ final class DeckMixControl: @unchecked Sendable {
 
     func setRateSchedule(_ schedule: RateScheduleHandle?) {
         _ = DRMixDeckSetRateSchedule(handle, schedule?.handle)
+    }
+
+    func setFilterSchedule(_ schedule: FilterScheduleHandle?) {
+        _ = DRMixDeckSetFilterSchedule(handle, schedule?.handle)
     }
 
     var mediaPositionFrames: Double {
