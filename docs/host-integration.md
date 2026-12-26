@@ -1,6 +1,6 @@
 # Host Integration Guide
 
-- **Applies to:** DabPlayer v1.5 additive public API contract
+- **Applies to:** DabPlayer v1.6 additive public API contract
   ([`interface.md`](interface.md), [`CHANGELOG.md`](../CHANGELOG.md))
 - **Audience:** host apps such as DabMusic integrating the Swift package
 
@@ -208,11 +208,25 @@ adding analysis or policy to DabPlayer:
   playback. Stop/seek/replace/unload/release interrupts unfinished readers
   with `.sourceInterrupted`; natural completion drains queued chunks then
   returns nil/EOF.
-- Long prefetched entries only decode ahead as far as the playback ring
-  allows; create readers before/near playback start for full analysis. Hub
-  replay history retains about two seconds (bounded) for late attach.
-  Complete contract: [`interface.md`](interface.md#decoded-pcm-reader-for-host-analysis)
-  and [`adr/0005-pcm-analysis-reader.md`](adr/0005-pcm-analysis-reader.md).
+- Default `.playbackWindow` readers on a long prefetched entry are limited by
+  the playback ring and stall when it fills. Pass
+  `options.mode = .fullEntry` to request analysis-ahead: the same producer
+  decodes to EOF, publishes PCM in order, and spools playback overflow to a
+  temporary disk file that is pumped into the unchanged ring as playback
+  drains it. This reaches full-entry EOF without a second resolver/network/
+  decode pass; cancel/overflow only affects that reader and playback stays
+  unaffected.
+- Use `DabPCMReader.probe(entry:configuration:)` (or
+  `player.probePCMEntry(_:)`/`mixer.probePCMEntry(_:)` to reuse opened
+  producer metadata) to check `DabPCMSourceInfo.isFinite`/`duration` before
+  choosing analysis: live/ICY/unknown-duration sources return
+  `isFinite == false` without opening a long-lived stream body.
+- Producer-attached hub history is bounded by playback ring capacity frames;
+  late attached readers after eviction start at the earliest retained chunk
+  (`startFrame` exposes the offset). Complete contract:
+  [`interface.md`](interface.md#decoded-pcm-reader-for-host-analysis) and
+  [`adr/0005-pcm-analysis-reader.md`](adr/0005-pcm-analysis-reader.md) /
+  [`adr/0006-full-entry-pcm-analysis-reuse.md`](adr/0006-full-entry-pcm-analysis-reuse.md).
 
 ## Conditioning the output format
 

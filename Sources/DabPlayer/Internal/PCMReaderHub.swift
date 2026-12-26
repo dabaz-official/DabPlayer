@@ -259,27 +259,146 @@ final class PCMReaderChannel: @unchecked Sendable {
     }
 }
 
+
+/// Serializes the producer background pump and manual-rendering pre-render
+/// top-up when a full-entry analysis request has spilled playback PCM.
+final class PCMPlaybackSpoolCoordinator: @unchecked Sendable {
+    private let lock = NSLock()
+    private let ring: PCMRingBuffer
+    private var spool: PCMPlaybackSpool?
+
+    init(ring: PCMRingBuffer) {
+        self.ring = ring
+    }
+
+    func prepare() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        if spool == nil {
+            spool = try PCMPlaybackSpool()
+        }
+    }
+
+    func appendAndPump(
+        left: UnsafePointer<Float>,
+        right: UnsafePointer<Float>,
+        frameCount: Int
+    ) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        if spool == nil {
+            spool = try PCMPlaybackSpool()
+        }
+        try spool?.append(left: left, right: right, frameCount: frameCount)
+        _ = try spool?.pump(into: ring)
+    }
+
+    var unwrittenFrames: Int64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return spool?.unwrittenFrames ?? 0
+    }
+
+    func pump() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let spool, spool.unwrittenFrames > 0 else { return }
+        _ = try spool.pump(into: ring)
+    }
+
+    func pumpIfNeeded() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let spool, spool.unwrittenFrames > 0 else { return }
+        _ = try? spool.pump(into: ring)
+    }
+
+    func cleanup() {
+        lock.lock()
+        defer { lock.unlock() }
+        spool?.cleanup()
+        spool = nil
+    }
+}
+
+/// Weakly tracks producer hubs for manual offline rendering so each offline
+/// render step can top up spooled playback PCM deterministically without
+/// touching the audio render callback.
+final class PCMHubStore: @unchecked Sendable {
+    private final class WeakHub {
+        weak var value: PCMSourceHub?
+
+        init(_ value: PCMSourceHub) {
+            self.value = value
+        }
+    }
+
+    private let lock = NSLock()
+    private var hubs: [WeakHub] = []
+
+    func register(_ hub: PCMSourceHub) {
+        lock.lock()
+        hubs.removeAll { $0.value == nil }
+        hubs.append(WeakHub(hub))
+        lock.unlock()
+    }
+
+    func pumpAll() {
+        lock.lock()
+        hubs.removeAll { $0.value == nil }
+        let snapshot = hubs.compactMap(\.value)
+        lock.unlock()
+        for hub in snapshot {
+            hub.pumpPlaybackSpoolIfNeeded()
+        }
+    }
+}
+
 /// Thread-safe fan-out hub owned by one playback producer (or a standalone
 /// decode session). One producer publishes decoded PCM; any number of readers
 /// attach with independent bounded queues.
 final class PCMSourceHub: @unchecked Sendable {
     let sampleRate: Double
+    let playbackSpool: PCMPlaybackSpoolCoordinator?
     private let historyLimitFrames: Int
     private let lock = NSLock()
     private var history: [CanonicalPCMChunk] = []
     private var historyFrames = 0
     private var subscribers: [ObjectIdentifier: PCMReaderChannel] = [:]
     private var currentDuration: TimeInterval?
+    private var sourceInfoStorage: DabPCMSourceInfo?
     private var terminal: PCMHubTerminal?
+    private var fullEntryRequestedStorage = false
 
-    init(sampleRate: Double, retainHistory: Bool = true) {
+    init(
+        sampleRate: Double,
+        retainHistory: Bool = true,
+        historyFrames: Int? = nil,
+        playbackRing: PCMRingBuffer? = nil
+    ) {
         self.sampleRate = sampleRate > 0 && sampleRate.isFinite ? sampleRate : 44_100
-        self.historyLimitFrames = retainHistory
-            ? min(max(4_096, Int((self.sampleRate * 2.0).rounded(.up))), 131_072)
-            : 0
+        self.playbackSpool = playbackRing.map { PCMPlaybackSpoolCoordinator(ring: $0) }
+        if !retainHistory {
+            self.historyLimitFrames = 0
+        } else if let historyFrames, historyFrames > 0 {
+            self.historyLimitFrames = historyFrames
+        } else {
+            self.historyLimitFrames = min(
+                max(4_096, Int((self.sampleRate * 2.0).rounded(.up))),
+                131_072
+            )
+        }
     }
 
-    func updateStreamInfo(duration: TimeInterval?) {
+    /// Polled on the producer background task; true after any attached reader
+    /// asked for `.fullEntry` decode-ahead.
+    var requestsFullEntryAnalysis: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return fullEntryRequestedStorage
+    }
+
+    func updateStreamInfo(duration: TimeInterval?, isSeekable: Bool? = nil) {
         let normalized: TimeInterval?
         if let duration, duration.isFinite, duration > 0 {
             normalized = duration
@@ -288,11 +407,23 @@ final class PCMSourceHub: @unchecked Sendable {
         }
         lock.lock()
         currentDuration = normalized
+        let seekable = isSeekable ?? sourceInfoStorage?.isSeekable ?? false
+        sourceInfoStorage = DabPCMSourceInfo(
+            isFinite: normalized != nil && seekable,
+            isSeekable: seekable,
+            duration: normalized
+        )
         let channels = Array(subscribers.values)
         lock.unlock()
         for channel in channels {
             channel.setDuration(normalized)
         }
+    }
+
+    var sourceInfo: DabPCMSourceInfo? {
+        lock.lock()
+        defer { lock.unlock() }
+        return sourceInfoStorage
     }
 
     func publish(
@@ -347,6 +478,10 @@ final class PCMSourceHub: @unchecked Sendable {
         }
     }
 
+    func pumpPlaybackSpoolIfNeeded() {
+        playbackSpool?.pumpIfNeeded()
+    }
+
     func finish() {
         applyTerminal(.finished)
     }
@@ -380,6 +515,9 @@ final class PCMSourceHub: @unchecked Sendable {
 
     func attach(options: DabPCMReaderOptions) -> PCMReaderChannel {
         lock.lock()
+        if options.mode == .fullEntry {
+            fullEntryRequestedStorage = true
+        }
         let channel = PCMReaderChannel(sampleRate: sampleRate, options: options)
         channel.hub = self
         channel.setDuration(currentDuration)

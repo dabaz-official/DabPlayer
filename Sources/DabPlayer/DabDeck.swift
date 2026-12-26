@@ -459,7 +459,8 @@ public final class DabDeck {
         }
 
         let token = allocateToken()
-        let hub = PCMSourceHub(sampleRate: sampleRate)
+        let hub = PCMSourceHub(sampleRate: sampleRate, historyFrames: ring.capacityFrames, playbackRing: ring)
+        mixer.registerPCMHub(hub)
         let newManaged = DeckManaged(
             token: token,
             entry: entry,
@@ -679,7 +680,8 @@ public final class DabDeck {
         }
 
         let token = allocateToken()
-        let hub = PCMSourceHub(sampleRate: sampleRate)
+        let hub = PCMSourceHub(sampleRate: sampleRate, historyFrames: ring.capacityFrames, playbackRing: ring)
+        mixer.registerPCMHub(hub)
         let newManaged = DeckManaged(
             token: token,
             entry: entry,
@@ -1108,6 +1110,22 @@ public final class DabDeck {
             isAdvancing ? playbackRate : 0,
             isAdvancing ? 1 : 0
         )
+    }
+
+    func pumpPlaybackSpoolIfNeeded() {
+        guard !released, let managed else { return }
+        managed.pcmHub.pumpPlaybackSpoolIfNeeded()
+    }
+
+    func pcmSourceInfo(forEntryID id: String) -> DabPCMSourceInfo? {
+        guard !released,
+              currentEntry?.id == id,
+              let managed,
+              managed.entry.id == id
+        else {
+            return nil
+        }
+        return managed.pcmHub.sourceInfo
     }
 
     func makePCMReader(

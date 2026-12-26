@@ -575,6 +575,264 @@ final class PCMReaderTests: XCTestCase {
         XCTAssertEqual(deck.state, .playing(entryID: "delayed"))
     }
 
+    func testFullEntryPrefetchedReaderReachesEOFWithoutSecondDecodeAndPreservesPlayback() async throws {
+        let config = configuration(
+            targetBufferDuration: 0.5,
+            retryPolicy: RetryPolicy(maxRetries: 0, initialDelay: 0, maxDelay: 0)
+        )
+        let longFixture = "markers_15s.flac"
+        let entry = AudioEntry(
+            id: "long",
+            source: .file(url: TestFixtures.url(longFixture))
+        )
+        let expected = try decodeReferenceFixture(longFixture)
+        XCTAssertGreaterThan(expected.frameCount, 32_768)
+        let counter = PCMByteSourceFactoryCounter()
+        let mixer = DabMixer(
+            configuration: config,
+            mode: .manualRendering,
+            maximumDeckCount: 2,
+            declickFrameCount: 0,
+            byteSourceFactory: { source, _ in
+                counter.increment()
+                guard case .file(let url) = source else { throw CancellationError() }
+                return try FileByteSource(url: url)
+            }
+        )
+        let deck = try XCTUnwrap(mixer.makeDeck(id: "long"))
+        deck.prepare(entry)
+        let ready = await waitUntil(timeout: 5.0) {
+            if case .ready(let id) = deck.state { return id == "long" }
+            return false
+        }
+        XCTAssertTrue(ready)
+        let ringFilled = await waitUntil(timeout: 5.0) {
+            (deck.bufferedTime ?? 0) >= 0.7
+        }
+        XCTAssertTrue(ringFilled)
+        let bufferedBefore = try XCTUnwrap(deck.bufferedTime)
+        XCTAssertEqual(counter.value, 1)
+
+        // Probe reuses the opened producer metadata and does not resolve or
+        // open another byte source.
+        let info = try await mixer.probePCMEntry(entry)
+        XCTAssertTrue(info.isFinite)
+        XCTAssertTrue(info.isSeekable)
+        XCTAssertEqual(try XCTUnwrap(info.duration), 15.0, accuracy: 0.1)
+        XCTAssertEqual(counter.value, 1)
+
+        let reader = mixer.makePCMReader(
+            for: entry,
+            options: DabPCMReaderOptions(
+                channelLayout: .stereo,
+                maximumChunkFrames: 4_096,
+                maximumBufferedFrames: 600_000,
+                mode: .fullEntry
+            )
+        )
+        XCTAssertEqual(counter.value, 1)
+        let chunks = try await collect(reader)
+        XCTAssertEqual(counter.value, 1)
+        assertChunks(chunks, expected: expected)
+        XCTAssertEqual(deck.state, .ready(entryID: "long"))
+        XCTAssertEqual(deck.renderedFrame, 0)
+        XCTAssertEqual(try XCTUnwrap(deck.bufferedTime), bufferedBefore, accuracy: 1e-6)
+        XCTAssertEqual(counter.value, 1)
+
+        // The prefetched ring still starts at frame zero and the spooled
+        // overflow is pumped into the unchanged playback path as it drains.
+        deck.start()
+        var renderedLeft: [Float] = []
+        var renderedRight: [Float] = []
+        while renderedLeft.count < expected.frameCount {
+            let remaining = expected.frameCount - renderedLeft.count
+            let chunk = try renderFrames(mixer, count: min(4_096, remaining))
+            renderedLeft.append(contentsOf: chunk.left)
+            renderedRight.append(contentsOf: chunk.right)
+            await Task.yield()
+        }
+        var maxDiff: Float = 0
+        for index in 0..<expected.frameCount {
+            maxDiff = max(maxDiff, abs(renderedLeft[index] - expected.left[index]))
+            maxDiff = max(maxDiff, abs(renderedRight[index] - expected.right[index]))
+        }
+        XCTAssertLessThan(maxDiff, 1e-5)
+        XCTAssertFalse(mixer.lastRenderUnderrun)
+        let ended = await waitUntil(timeout: 5.0) {
+            if case .ended(let id) = deck.state { return id == "long" }
+            return false
+        }
+        XCTAssertTrue(ended)
+    }
+
+    func testFullEntryReaderCancellationAndOverflowDoNotAlterPrefetchedPlayback() async throws {
+        let config = configuration(
+            targetBufferDuration: 0.25,
+            retryPolicy: RetryPolicy(maxRetries: 0, initialDelay: 0, maxDelay: 0)
+        )
+        let fixture = "markers_3s.flac"
+        let expected = try decodeReferenceFixture(fixture)
+        let entry = AudioEntry(
+            id: "long3",
+            source: .file(url: TestFixtures.url(fixture))
+        )
+
+        // Cancel a full-entry reader after receiving a chunk: the prefetched
+        // ring and playback remain usable and sample-exact.
+        let counter = PCMByteSourceFactoryCounter()
+        let mixer = DabMixer(
+            configuration: config,
+            mode: .manualRendering,
+            maximumDeckCount: 2,
+            declickFrameCount: 0,
+            byteSourceFactory: { source, _ in
+                counter.increment()
+                guard case .file(let url) = source else { throw CancellationError() }
+                return try FileByteSource(url: url)
+            }
+        )
+        let deck = try XCTUnwrap(mixer.makeDeck(id: "long3"))
+        deck.prepare(entry)
+        let ready = await waitUntil(timeout: 5.0) {
+            if case .ready(let id) = deck.state { return id == "long3" }
+            return false
+        }
+        XCTAssertTrue(ready)
+        let ringFilled = await waitUntil(timeout: 5.0) {
+            (deck.bufferedTime ?? 0) >= 0.3
+        }
+        XCTAssertTrue(ringFilled)
+        let bufferedBefore = try XCTUnwrap(deck.bufferedTime)
+        let reader = mixer.makePCMReader(
+            for: entry,
+            options: DabPCMReaderOptions(mode: .fullEntry)
+        )
+        let first = try await reader.nextChunk()
+        XCTAssertEqual(first?.startFrame, 0)
+        reader.cancel()
+        let afterCancel = try await reader.nextChunk()
+        XCTAssertNil(afterCancel)
+        XCTAssertEqual(counter.value, 1)
+        XCTAssertEqual(deck.state, .ready(entryID: "long3"))
+        XCTAssertEqual(deck.renderedFrame, 0)
+        XCTAssertEqual(try XCTUnwrap(deck.bufferedTime), bufferedBefore, accuracy: 1e-6)
+
+        deck.start()
+        let head = try renderFrames(mixer, count: 4_096)
+        for index in 0..<4_096 {
+            XCTAssertEqual(head.left[index], expected.left[index], accuracy: 1e-5)
+            XCTAssertEqual(head.right[index], expected.right[index], accuracy: 1e-5)
+        }
+        XCTAssertFalse(deck.lastRenderUnderrun)
+        deck.stop()
+
+        // A slow full-entry reader overflow closes only that reader; the deck
+        // remains ready and its prefetched ring is still intact.
+        deck.prepare(entry)
+        let readyAgain = await waitUntil(timeout: 5.0) {
+            if case .ready(let id) = deck.state { return id == "long3" }
+            return false
+        }
+        XCTAssertTrue(readyAgain)
+        let ringFilledAgain = await waitUntil(timeout: 5.0) {
+            (deck.bufferedTime ?? 0) >= 0.3
+        }
+        XCTAssertTrue(ringFilledAgain)
+        let slowReader = mixer.makePCMReader(
+            for: entry,
+            options: DabPCMReaderOptions(
+                maximumChunkFrames: 256,
+                maximumBufferedFrames: 512,
+                mode: .fullEntry
+            )
+        )
+        do {
+            _ = try await slowReader.nextChunk()
+            XCTFail("expected overflow")
+        } catch let error as DabPCMReaderError {
+            XCTAssertEqual(error.code, .bufferOverflow)
+        }
+        XCTAssertEqual(deck.state, .ready(entryID: "long3"))
+        deck.start()
+        let headAgain = try renderFrames(mixer, count: 4_096)
+        for index in 0..<4_096 {
+            XCTAssertEqual(headAgain.left[index], expected.left[index], accuracy: 1e-5)
+        }
+        XCTAssertFalse(deck.lastRenderUnderrun)
+        deck.stop()
+    }
+
+    func testProbeSourceCharacteristicsForLocalRemoteFixedAndICY() async throws {
+        let recorder = PCMResolverRecorder()
+        let localEntry = AudioEntry(
+            id: "probe-local",
+            resolver: { reason in
+                recorder.record(reason)
+                return .file(url: TestFixtures.url("pair_a_lame.mp3"))
+            }
+        )
+        let localInfo = try await DabPCMReader.probe(
+            entry: localEntry,
+            configuration: configuration()
+        )
+        XCTAssertTrue(localInfo.isFinite)
+        XCTAssertTrue(localInfo.isSeekable)
+        XCTAssertEqual(try XCTUnwrap(localInfo.duration), 0.5, accuracy: 0.02)
+        XCTAssertEqual(recorder.reasons, ["prefetch"])
+
+        let server = try LocalTestServer()
+        defer { server.stop() }
+        let fixedInfo = try await DabPCMReader.probe(
+            entry: AudioEntry(
+                id: "probe-remote",
+                source: .remote(url: server.url(for: "pair_a_lame.mp3"), headers: [:])
+            ),
+            configuration: configuration()
+        )
+        XCTAssertTrue(fixedInfo.isFinite)
+        XCTAssertTrue(fixedInfo.isSeekable)
+        XCTAssertEqual(try XCTUnwrap(fixedInfo.duration), 0.5, accuracy: 0.02)
+
+        let icyInfo = try await DabPCMReader.probe(
+            entry: AudioEntry(
+                id: "probe-icy",
+                source: .remote(
+                    url: server.url(for: "pair_a_lame.mp3", queryItems: [
+                        URLQueryItem(name: "icy", value: "1"),
+                        URLQueryItem(name: "metaint", value: "2048")
+                    ]),
+                    headers: [:]
+                )
+            ),
+            configuration: configuration()
+        )
+        XCTAssertFalse(icyInfo.isFinite)
+        XCTAssertFalse(icyInfo.isSeekable)
+        XCTAssertNil(icyInfo.duration)
+
+        do {
+            _ = try await DabPCMReader.probe(
+                entry: AudioEntry(id: "probe-invalid"),
+                configuration: configuration()
+            )
+            XCTFail("expected invalid source")
+        } catch let error as DabPCMReaderError {
+            XCTAssertEqual(error.code, .invalidSource)
+        }
+        do {
+            _ = try await DabPCMReader.probe(
+                entry: AudioEntry(
+                    id: "probe-resolver-fail",
+                    resolver: { _ in throw NSError(domain: "Probe", code: 1) }
+                ),
+                configuration: configuration()
+            )
+            XCTFail("expected resolver failure")
+        } catch let error as DabPCMReaderError {
+            XCTAssertEqual(error.code, .resolverFailed)
+        }
+    }
+
     func testPlaybackStopSeekAndFailureInterruptReaders() async throws {
         // Terminal resolver failure is delivered as a structured reader error.
         let badEntry = AudioEntry(

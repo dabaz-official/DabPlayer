@@ -83,7 +83,11 @@ final class PlaybackProducer: @unchecked Sendable {
 
     func run() async {
         var didTerminate = false
+        var analysisAhead = false
+        var analysisAheadUnavailable = false
+        let spoolCoordinator = pcmHub?.playbackSpool
         defer {
+            spoolCoordinator?.cleanup()
             if !didTerminate {
                 pcmHub?.interrupt()
             }
@@ -243,7 +247,7 @@ final class PlaybackProducer: @unchecked Sendable {
                     openedDuration = finalDuration
                     openedSeekable = decoderInfo.isSeekable
                 }
-                pcmHub?.updateStreamInfo(duration: openedDuration)
+                pcmHub?.updateStreamInfo(duration: openedDuration, isSeekable: openedSeekable)
                 if !didOpenOnce {
                     didOpenOnce = true
                     await onEvent(
@@ -276,6 +280,18 @@ final class PlaybackProducer: @unchecked Sendable {
                     if Task.isCancelled { return }
                     await emitMetadata(from: byteSource, generation: generation)
                     if framesRead == 0 {
+                        if analysisAhead, let spoolCoordinator {
+                            pcmHub?.finish()
+                            didTerminate = true
+                            await finishAnalysisAhead(
+                                coordinator: spoolCoordinator,
+                                ring: ring,
+                                totalFrames: framesWritten,
+                                didBecomeReady: &didBecomeReady,
+                                generation: generation
+                            )
+                            return
+                        }
                         ring.markSourceEnded()
                         pcmHub?.finish()
                         didTerminate = true
@@ -299,6 +315,18 @@ final class PlaybackProducer: @unchecked Sendable {
                     if let maxOutputFrames {
                         let remainingAllowed = maxOutputFrames - framesWritten
                         if remainingAllowed <= 0 {
+                            if analysisAhead, let spoolCoordinator {
+                                pcmHub?.finish()
+                                didTerminate = true
+                                await finishAnalysisAhead(
+                                    coordinator: spoolCoordinator,
+                                    ring: ring,
+                                    totalFrames: framesWritten,
+                                    didBecomeReady: &didBecomeReady,
+                                    generation: generation
+                                )
+                                return
+                            }
                             ring.markSourceEnded()
                             pcmHub?.finish()
                             didTerminate = true
@@ -325,6 +353,63 @@ final class PlaybackProducer: @unchecked Sendable {
 
                     while offset < framesRead {
                         if Task.isCancelled { return }
+                        if !analysisAhead,
+                           !analysisAheadUnavailable,
+                           let pcmHub,
+                           pcmHub.requestsFullEntryAnalysis {
+                            if let spoolCoordinator {
+                                do {
+                                    try spoolCoordinator.prepare()
+                                    analysisAhead = true
+                                } catch {
+                                    analysisAheadUnavailable = true
+                                    pcmHub.fail(DabPCMReaderError(
+                                        code: .decode,
+                                        message: "Could not create analysis PCM spool"
+                                    ))
+                                }
+                            } else {
+                                analysisAheadUnavailable = true
+                                pcmHub.fail(DabPCMReaderError(
+                                    code: .decode,
+                                    message: "Playback spool is unavailable"
+                                ))
+                            }
+                        }
+                        if analysisAhead, let spoolCoordinator {
+                            let count = framesRead - offset
+                            let chunkStartFrame = effectiveStartFrame + framesWritten
+                            let entryDuration = openedDuration > 0 ? openedDuration : nil
+                            if let pcmHub {
+                                leftBuffer.withUnsafeBufferPointer { left in
+                                    rightBuffer.withUnsafeBufferPointer { right in
+                                        pcmHub.publish(
+                                            left: left.baseAddress! + offset,
+                                            right: right.baseAddress! + offset,
+                                            frameCount: count,
+                                            startFrame: chunkStartFrame,
+                                            entryDuration: entryDuration
+                                        )
+                                    }
+                                }
+                            }
+                            try leftBuffer.withUnsafeBufferPointer { left in
+                                try rightBuffer.withUnsafeBufferPointer { right in
+                                    try spoolCoordinator.appendAndPump(
+                                        left: left.baseAddress! + offset,
+                                        right: right.baseAddress! + offset,
+                                        frameCount: count
+                                    )
+                                }
+                            }
+                            framesWritten += Int64(count)
+                            offset = framesRead
+                            if !didBecomeReady, Int(ring.framesWritten) >= startupFrames {
+                                didBecomeReady = true
+                                await onEvent(.startupReady, generation)
+                            }
+                            break
+                        }
                         let written = leftBuffer.withUnsafeBufferPointer { left in
                             rightBuffer.withUnsafeBufferPointer { right in
                                 ring.write(
@@ -365,6 +450,18 @@ final class PlaybackProducer: @unchecked Sendable {
                         }
                     }
                     if let maxOutputFrames, framesWritten >= maxOutputFrames {
+                        if analysisAhead, let spoolCoordinator {
+                            pcmHub?.finish()
+                            didTerminate = true
+                            await finishAnalysisAhead(
+                                coordinator: spoolCoordinator,
+                                ring: ring,
+                                totalFrames: framesWritten,
+                                didBecomeReady: &didBecomeReady,
+                                generation: generation
+                            )
+                            return
+                        }
                         ring.markSourceEnded()
                         pcmHub?.finish()
                         didTerminate = true
@@ -414,6 +511,60 @@ final class PlaybackProducer: @unchecked Sendable {
                 return
             }
         }
+    }
+
+    private func finishAnalysisAhead(
+        coordinator: PCMPlaybackSpoolCoordinator,
+        ring: PCMRingBuffer,
+        totalFrames: Int64,
+        didBecomeReady: inout Bool,
+        generation: UInt64
+    ) async {
+        var pumpFailed = false
+        let responsiveUntil = DispatchTime.now().uptimeNanoseconds + 50_000_000
+        while !Task.isCancelled && coordinator.unwrittenFrames > 0 {
+            do {
+                try coordinator.pump()
+            } catch {
+                pumpFailed = true
+                break
+            }
+            if !didBecomeReady, Int(ring.framesWritten) >= startupFrames {
+                didBecomeReady = true
+                await onEvent(.startupReady, generation)
+            }
+            if coordinator.unwrittenFrames > 0 {
+                if DispatchTime.now().uptimeNanoseconds < responsiveUntil {
+                    await Task.yield()
+                } else {
+                    do {
+                        try await Task.sleep(nanoseconds: 5_000_000)
+                    } catch {
+                        return
+                    }
+                }
+            }
+        }
+        if Task.isCancelled {
+            return
+        }
+        if pumpFailed {
+            await onEvent(
+                .failed(PlayerError(
+                    code: .decode,
+                    message: "Could not read analysis PCM spool",
+                    underlyingDescription: "PCM spool I/O failed"
+                )),
+                generation
+            )
+            return
+        }
+        ring.markSourceEnded()
+        if !didBecomeReady {
+            didBecomeReady = true
+            await onEvent(.startupReady, generation)
+        }
+        await onEvent(.finished(totalFrames: totalFrames), generation)
     }
 
     private struct WindowedSeekPlan {

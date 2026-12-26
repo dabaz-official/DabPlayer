@@ -8,6 +8,19 @@ public enum DabPCMChannelLayout: Sendable, Equatable {
     case stereo
 }
 
+/// How an attached reader relates to the producer's playback ring.
+public enum DabPCMReaderMode: Sendable, Equatable {
+    /// Follow the producer's normal playback-ring progression. A prefetched
+    /// entry is limited by the playback ring / retained history window.
+    case playbackWindow
+    /// Request the attached producer to keep decoding to the entry's end even
+    /// while its playback ring is full (spooling the overflow for playback),
+    /// so this reader can reach EOF without a second resolver/network/decode
+    /// pass. Standalone readers already decode independently and ignore this
+    /// distinction. Playback preload/start/ring contents are not altered.
+    case fullEntry
+}
+
 /// Configuration for a decoded PCM reader.
 public struct DabPCMReaderOptions: Sendable, Equatable {
     /// Output channel layout. Defaults to `.stereo`, matching playback PCM;
@@ -21,18 +34,42 @@ public struct DabPCMReaderOptions: Sendable, Equatable {
     /// Attached playback readers fail with `.bufferOverflow` on overflow so
     /// playback is never blocked; standalone readers wait instead.
     public var maximumBufferedFrames: Int
+    /// Attached reader mode. Defaults to `.playbackWindow` (preserves the
+    /// playback-ring/history window); `.fullEntry` asks the producer to decode
+    /// ahead to EOF while spooling overflow for playback.
+    public var mode: DabPCMReaderMode
 
     /// Creates reader options with bounded defaults (4096-frame chunks and
     /// 262,144 buffered frames, about six seconds at 44.1 kHz).
     public init(
         channelLayout: DabPCMChannelLayout = .stereo,
         maximumChunkFrames: Int = 4_096,
-        maximumBufferedFrames: Int = 262_144
+        maximumBufferedFrames: Int = 262_144,
+        mode: DabPCMReaderMode = .playbackWindow
     ) {
         self.channelLayout = channelLayout
         let chunk = min(max(1, maximumChunkFrames), 65_536)
         self.maximumChunkFrames = chunk
         self.maximumBufferedFrames = max(chunk, maximumBufferedFrames)
+        self.mode = mode
+    }
+}
+
+/// Preflight characteristics of an entry's decoded source.
+public struct DabPCMSourceInfo: Sendable, Equatable {
+    /// True when the source is finite and its media duration is known and
+    /// positive. Live/sequential/unknown-duration streams are false.
+    public let isFinite: Bool
+    /// Whether the opened source is seekable.
+    public let isSeekable: Bool
+    /// Known media duration in seconds, or nil when unknown.
+    public let duration: TimeInterval?
+
+    /// Creates a source-information snapshot.
+    public init(isFinite: Bool, isSeekable: Bool, duration: TimeInterval?) {
+        self.isFinite = isFinite
+        self.isSeekable = isSeekable
+        self.duration = duration
     }
 }
 

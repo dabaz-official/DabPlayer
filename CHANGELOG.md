@@ -5,6 +5,57 @@ this file. Versions follow the semantic-versioning policy in
 [`docs/interface.md`](docs/interface.md); a package release is identified by
 its git tag.
 
+## 1.6.0 - 2026-12-26
+
+### Added
+
+- Full-entry analysis reuse for attached prefetched/ready producers:
+  - `DabPCMReaderMode` (`.playbackWindow` default, `.fullEntry`) and
+    `DabPCMReaderOptions.mode`.
+  - `.fullEntry` requests an attached producer to keep decoding to EOF
+    independently of playback-ring backpressure. Decoded PCM is published to
+    the hub in order; playback overflow is written to a temporary disk spool
+    and pumped into the unchanged playback ring as space frees, with source
+    end deferred until the spool drains. Long prefetched entries are read from
+    frame 0 through EOF with no second resolver call, HTTP request, or decoder;
+    playback preload/start/ring contents are not delayed or altered.
+  - Cancelling or overflowing a `.fullEntry` reader detaches/fails only that
+    reader; producer analysis-ahead/spool/pump continues and playback remains
+    unaffected. Spool cleaned on producer completion/cancellation.
+  - Producer-attached hub replay history is now sized to the producer's
+    playback ring capacity frames (instead of a fixed two seconds), so a
+    prefetched producer's ring-capacity prefix is retained from frame 0 for
+    full-entry attach; `.playbackWindow` default still exposes the explicit
+    long-prefetched ring/stall limit.
+- Source preflight:
+  - `DabPCMSourceInfo` (`isFinite`, `isSeekable`, `duration`),
+    `DabPCMReader.probe(entry:configuration:) async throws`,
+    `DabPlayer.probePCMEntry(_:) async throws`, and
+    `DabMixer.probePCMEntry(_:) async throws`.
+  - Remote HEAD inspection detects `icy-metaint`/unknown `Content-Length` and
+    reports non-finite/unknown without opening a long-lived stream body; local
+    and fixed Range sources open only enough to configure AudioToolbox and
+    query duration/seekability (no full decode). Active/prefetched
+    player/mixer probes reuse already-opened producer metadata without another
+    resolver or byte-source call. Resolver preflight uses existing `.prefetch`
+    and structured `DabPCMReaderError` failures.
+- `PlaybackProducer` analysis-ahead spool uses a disk-backed temporary FIFO
+  (`PCMPlaybackSpool`) off the render path; normal `.playbackWindow` behavior
+  and no-reader paths remain unchanged. iOS Simulator build compatibility
+  preserved.
+- `PCMReaderTests` expanded with full-entry prefetched 15 s FLAC EOF exact PCM
+  + no duplicate byte-source/resolver + full playback sample exactness after
+  spool pump, reader cancel/overflow isolation on prefetched 3 s FLAC, and
+  local/fixed-HTTP/ICY/resolver-failure probe tests.
+- ADR [`docs/adr/0006-full-entry-pcm-analysis-reuse.md`](docs/adr/0006-full-entry-pcm-analysis-reuse.md)
+  and v1.6 documentation updates.
+
+### Verification baseline
+
+- Local suite: 137 tests executed (9 opt-in hardware tests skipped), 0 failures.
+- `PCMReaderTests` (13 tests) pass in normal and ThreadSanitizer runs.
+- Generic iOS Simulator build passes.
+
 ## 1.5.0 - 2026-12-26
 
 ### Added

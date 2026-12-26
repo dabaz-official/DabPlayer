@@ -66,6 +66,7 @@ public final class DabMixer {
     public weak var delegate: (any DabMixerDelegate)?
 
     let byteSourceFactory: PlaybackProducer.ByteSourceFactory?
+    private let pcmHubStore = PCMHubStore()
     /// Internal for manual-rendering tests.
     let engine: MixPlaybackEngine?
 
@@ -125,6 +126,10 @@ public final class DabMixer {
         )
         self.engine = engine
         self.sampleRate = engine?.sampleRate ?? configuration.outputSampleRate ?? 44_100
+        let hubStore = pcmHubStore
+        engine?.onManualRender = {
+            hubStore.pumpAll()
+        }
         engine?.setVolume(volumeStorage)
         engine?.onOutputFailure = { [weak self] description in
             Task { @MainActor [weak self] in
@@ -258,6 +263,25 @@ public final class DabMixer {
 
     // MARK: - Decoded PCM readers
 
+    /// Preflights whether `entry` is a finite source with a known positive
+    /// duration without streaming its decoded audio. Reuses an owning deck's
+    /// already-opened producer metadata when available; otherwise performs an
+    /// independent `.prefetch` resolver/header/container inspection via
+    /// `DabPCMReader.probe`.
+    public func probePCMEntry(_ entry: AudioEntry) async throws -> DabPCMSourceInfo {
+        for deck in decks {
+            if let info = deck.pcmSourceInfo(forEntryID: entry.id) {
+                return info
+            }
+        }
+        var readerConfiguration = configuration
+        readerConfiguration.outputSampleRate = sampleRate
+        return try await DabPCMReader.probe(
+            entry: entry,
+            configuration: readerConfiguration
+        )
+    }
+
     /// Creates a decoded PCM reader for `entry` for host/analysis consumption
     /// off the render path.
     ///
@@ -361,6 +385,10 @@ public final class DabMixer {
     func startupThreshold(capacity: Int) -> Int {
         let desired = max(1, Int((configuration.startupBufferDuration * sampleRate).rounded(.up)))
         return min(capacity, desired)
+    }
+
+    func registerPCMHub(_ hub: PCMSourceHub) {
+        pcmHubStore.register(hub)
     }
 
     func emit(deckID: DeckID, event: DeckEvent) {

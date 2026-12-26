@@ -5,7 +5,7 @@ the path from a remote or local audio resource to decoded PCM and speaker
 output; catalog, metadata, queue policy, persistence, and UI stay in the host
 app.
 
-> **Status:** v1.5 additive public API contract (see
+> **Status:** v1.6 additive public API contract (see
 > [`CHANGELOG.md`](CHANGELOG.md) and the versioning policy in
 > [`docs/interface.md`](docs/interface.md)). The production package at the
 > repository root implements the single-entry core — local/remote MP3, AAC/M4A,
@@ -24,8 +24,9 @@ app.
 > sample-level gain envelopes, per-deck pitch-preserving playback rate with
 > shared-bus frame scheduling, public offline manual rendering for
 > deterministic stereo output, an optional off-render decoded PCM reader for
-> host analysis (with active/prefetched producer reuse), and an iOS
-> `AVAudioSession`
+> host analysis (with active/prefetched producer reuse, full-entry prefetched
+> analysis-ahead spooling, and source finiteness/duration preflight), and an
+> iOS `AVAudioSession`
 > interruption/route-change coordinator. Known validation and fixture limits
 > are recorded in `docs/phase-1-notes.md`, `docs/phase-2-notes.md`,
 > `docs/phase-3-notes.md`, `docs/flac-support.md`, and the hardware validation
@@ -47,7 +48,9 @@ DabPlayer owns:
 - an optional decoded PCM reader (`DabPCMReader`) that reuses active/prefetched
   producer decode/network work or decodes standalone entries for off-render
   host analysis, with bounded buffers, mono/stereo Float32 chunks, media
-  timeline timestamps, and prompt cancellation/backpressure isolation
+  timeline timestamps, prompt cancellation/backpressure isolation, a full-entry
+  attached mode that decodes prefetched entries ahead to EOF with disk-spooled
+  playback overflow, and source finiteness/duration preflight
 - a main-actor playback facade with state, progress, and error events
 - a lock-free audio-clock timeline (`PlayerClock`) that hosts can sample at
   display refresh rate for rendered or latency-compensated audible time
@@ -152,6 +155,16 @@ let reader = player.makePCMReader(for: entry)       // reuse active/prefetched p
 // or mixer.makePCMReader(for: entry)               // reuse any mixer deck producer
 // or DabPCMReader.open(entry: entry, configuration: config) // standalone decode
 
+// For a long prefetched entry, request full-entry decode reuse (no second
+// resolver/HTTP/decode pass; overflow is spooled for playback):
+let fullReader = mixer.makePCMReader(
+    for: entry,
+    options: DabPCMReaderOptions(mode: .fullEntry)
+)
+// Preflight finiteness/known duration before choosing analysis:
+let info = try await DabPCMReader.probe(entry: entry, configuration: config)
+// info.isFinite / info.isSeekable / info.duration
+
 for try await chunk in reader {
     // chunk.left / chunk.right (nil for .mono), chunk.sampleRate,
     // chunk.frameCount, chunk.startFrame (media timeline), chunk.entryDuration
@@ -167,7 +180,9 @@ attached playback never blocks on a slow reader (it closes only that reader
 with `.bufferOverflow`), while standalone readers pause decode; `cancel()`/
 `close()` is prompt and never disturbs playback. See
 [`docs/interface.md`](docs/interface.md#decoded-pcm-reader-for-host-analysis)
-and [`docs/adr/0005-pcm-analysis-reader.md`](docs/adr/0005-pcm-analysis-reader.md).
+and [`docs/adr/0005-pcm-analysis-reader.md`](docs/adr/0005-pcm-analysis-reader.md);
+full-entry reuse and preflight are documented in
+[`docs/adr/0006-full-entry-pcm-analysis-reuse.md`](docs/adr/0006-full-entry-pcm-analysis-reuse.md).
 
 ### Multi-deck mixing for DabMix
 
@@ -248,6 +263,9 @@ frame coordinate. See
 - [`docs/adr/0005-pcm-analysis-reader.md`](docs/adr/0005-pcm-analysis-reader.md) —
   architecture decision: optional decoded PCM reader/hub for host analysis and
   producer reuse
+- [`docs/adr/0006-full-entry-pcm-analysis-reuse.md`](docs/adr/0006-full-entry-pcm-analysis-reuse.md) —
+  architecture decision: full-entry prefetched analysis-ahead spooling and
+  source finiteness/duration preflight
 - [`docs/design-review-risks.md`](docs/design-review-risks.md) — risks and
   clarifications to settle during Phase 0
 - [`AGENTS.md`](AGENTS.md) — project contract, pins, commands, and gates

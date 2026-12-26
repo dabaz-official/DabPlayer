@@ -33,6 +33,7 @@ private struct ManagedRingState {
 public final class DabPlayer {
     private let configuration: DabPlayerConfiguration
     private let byteSourceFactory: PlaybackProducer.ByteSourceFactory?
+    private let pcmHubStore = PCMHubStore()
     /// Internal for manual-rendering tests; not part of the public API.
     let engine: PlaybackEngine?
     let sampleRate: Double
@@ -111,6 +112,21 @@ public final class DabPlayer {
             entry: entry,
             configuration: readerConfiguration,
             options: options
+        )
+    }
+
+    /// Preflights whether `entry` is a finite source with a known positive
+    /// duration without streaming its decoded audio. Reuses already-opened
+    /// producer metadata when `entry` is active/prefetched; otherwise performs
+    /// an independent `.prefetch` resolver/header/container inspection via
+    /// `DabPCMReader.probe`.
+    public func probePCMEntry(_ entry: AudioEntry) async throws -> DabPCMSourceInfo {
+        if let hub = pcmHub(for: entry), let info = hub.sourceInfo {
+            return info
+        }
+        return try await DabPCMReader.probe(
+            entry: entry,
+            configuration: configuration
         )
     }
 
@@ -262,6 +278,10 @@ public final class DabPlayer {
         )
         self.engine = engine
         self.sampleRate = engine?.sampleRate ?? configuration.outputSampleRate ?? 44_100
+        let hubStore = pcmHubStore
+        engine?.onManualRender = {
+            hubStore.pumpAll()
+        }
         engine?.onOutputFailure = { [weak self] description in
             Task { @MainActor [weak self] in
                 self?.handleOutputFailure(description)
@@ -679,7 +699,8 @@ public final class DabPlayer {
         let token = allocateToken()
         let capacity = ring.capacityFrames
         let threshold = startupThreshold(capacity: capacity)
-        let hub = PCMSourceHub(sampleRate: sampleRate)
+        let hub = PCMSourceHub(sampleRate: sampleRate, historyFrames: ring.capacityFrames, playbackRing: ring)
+        pcmHubStore.register(hub)
         var state = ManagedRingState(
             token: token,
             entry: plannedEntry,
@@ -798,7 +819,8 @@ public final class DabPlayer {
         let token = allocateToken()
         let capacity = ring.capacityFrames
         let threshold = startupThreshold(capacity: capacity)
-        let hub = PCMSourceHub(sampleRate: sampleRate)
+        let hub = PCMSourceHub(sampleRate: sampleRate, historyFrames: ring.capacityFrames, playbackRing: ring)
+        pcmHubStore.register(hub)
         var state = ManagedRingState(
             token: token,
             entry: entry,

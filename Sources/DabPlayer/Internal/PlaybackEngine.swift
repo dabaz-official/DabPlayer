@@ -82,6 +82,9 @@ final class PlaybackEngine: @unchecked Sendable {
     private let clockHandle: OpaquePointer
     private var lastOutputLatencyRefreshHostTime: TimeInterval = 0
 
+    /// Invoked off the audio render callback before a manual-rendering step
+    /// (used for deterministic playback spool top-up).
+    var onManualRender: (@Sendable () -> Void)?
     /// Called off the render path when an intended engine restart fails.
     var onOutputFailure: (@Sendable (String) -> Void)?
     /// Internal test seams for simulating restart failures without hardware.
@@ -638,6 +641,7 @@ final class PlaybackEngine: @unchecked Sendable {
         guard maxFrames > 0 else {
             return StereoSamples(left: [], right: [])
         }
+        onManualRender?()
         guard let buffer = AVAudioPCMBuffer(
             pcmFormat: engine.manualRenderingFormat,
             frameCapacity: AVAudioFrameCount(maxFrames)

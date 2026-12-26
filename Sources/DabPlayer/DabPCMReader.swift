@@ -152,6 +152,168 @@ public final class DabPCMReader: AsyncSequence, @unchecked Sendable {
         return DabPCMReader(channel: channel, session: session)
     }
 
+    /// Performs an asynchronous preflight check of `entry`'s source without
+    /// streaming or decoding the full audio. Returns whether the source is a
+    /// finite entry with a known positive media duration, whether it is
+    /// seekable, and that duration.
+    ///
+    /// Sequential/ICY/unknown-duration responses are reported as
+    /// `isFinite == false` without opening a long-lived playback stream body
+    /// (the remote HEAD response is inspected for `icy-metaint` / unknown
+    /// `Content-Length`). Local files and fixed Range responses are opened only
+    /// enough to configure AudioToolbox and query container duration/seekability.
+    /// The call resolves the entry with `.prefetch` and may perform HEAD/range
+    /// probe requests; hosts should avoid calling it repeatedly for the same
+    /// entry. For active/prefetched entries `DabPlayer`/`DabMixer`
+    /// `probePCMEntry(_:)` reuse the already-opened producer metadata when
+    /// available.
+    public static func probe(
+        entry: AudioEntry,
+        configuration: DabPlayerConfiguration = .init()
+    ) async throws -> DabPCMSourceInfo {
+        let source: AudioSource
+        do {
+            if let resolver = entry.resolver {
+                source = try await resolver(.prefetch)
+            } else if let direct = entry.source {
+                source = direct
+            } else {
+                throw DabPCMReaderError(
+                    code: .invalidSource,
+                    message: "AudioEntry has neither source nor resolver"
+                )
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as DabPCMReaderError {
+            throw error
+        } catch {
+            let localized: String? = {
+                if let localizedError = error as? LocalizedError,
+                   let description = localizedError.errorDescription {
+                    return description
+                }
+                let description = error.localizedDescription
+                return description.isEmpty ? nil : description
+            }()
+            throw DabPCMReaderError(
+                code: .resolverFailed,
+                message: "AudioEntry resolver failed",
+                underlyingDescription: String(describing: error),
+                underlyingLocalizedDescription: localized
+            )
+        }
+
+        let byteSource: any ByteSource
+        do {
+            switch source {
+            case .file(let url):
+                byteSource = try FileByteSource(url: url)
+            case .remote(let url, let headers):
+                guard let scheme = url.scheme?.lowercased(),
+                      scheme == "http" || scheme == "https"
+                else {
+                    throw DabPCMReaderError(
+                        code: .invalidSource,
+                        message: "Remote source requires an http or https URL",
+                        underlyingDescription: url.absoluteString
+                    )
+                }
+                let icyHeaders = headersRequestingICYMetadata(headers)
+                let head = try HTTPRangeClient.fetch(
+                    url: url,
+                    headers: icyHeaders,
+                    method: "HEAD"
+                )
+                if head.statusCode == 200,
+                   (head.header("icy-metaint") != nil ||
+                    head.header("content-length") == nil) {
+                    return DabPCMSourceInfo(
+                        isFinite: false,
+                        isSeekable: false,
+                        duration: nil
+                    )
+                }
+                if head.statusCode == 200,
+                   let lengthText = head.header("content-length"),
+                   let length = Int64(lengthText),
+                   length >= 0 {
+                    byteSource = try HTTPRangeByteSource(
+                        url: url,
+                        headers: headers,
+                        preflight: head
+                    )
+                } else {
+                    byteSource = try HTTPRemoteByteSourceFactory.make(
+                        url: url,
+                        headers: headers,
+                        preferSequential: false
+                    )
+                }
+            }
+        } catch let error as DabPCMReaderError {
+            throw error
+        } catch let error as ByteSourceError {
+            let mapped: DabPCMReaderError.Code
+            switch error {
+            case .invalidURL, .fileOpenFailed, .fileReadFailed:
+                mapped = .invalidSource
+            default:
+                mapped = .network
+            }
+            throw DabPCMReaderError(
+                code: mapped,
+                message: error.description,
+                underlyingDescription: String(describing: error)
+            )
+        } catch {
+            throw DabPCMReaderError(
+                code: .network,
+                message: "Audio source preflight failed",
+                underlyingDescription: String(describing: error)
+            )
+        }
+
+        let sampleRate = configuration.outputSampleRate ?? 44_100
+        do {
+            let decoder = try PCMDecoder(source: byteSource)
+            let info = try decoder.configure(
+                sampleRate: sampleRate,
+                queryDuration: true
+            )
+            let duration: TimeInterval? = (
+                info.duration.isFinite && info.duration > 0
+            ) ? info.duration : nil
+            let seekable = info.isSeekable
+            return DabPCMSourceInfo(
+                isFinite: duration != nil && seekable,
+                isSeekable: seekable,
+                duration: duration
+            )
+        } catch let error as PCMDecoderError {
+            let mapped: DabPCMReaderError.Code
+            switch error {
+            case .openFailed, .wrapFailed, .invalidSampleRate:
+                mapped = .unsupportedFormat
+            case .configureFailed, .propertyFailed, .seekFailed, .readFailed:
+                mapped = .decode
+            case .sourceReadFailed:
+                mapped = .network
+            }
+            throw DabPCMReaderError(
+                code: mapped,
+                message: "Could not inspect audio source",
+                underlyingDescription: String(describing: error)
+            )
+        } catch {
+            throw DabPCMReaderError(
+                code: .decode,
+                message: "Could not inspect audio source",
+                underlyingDescription: String(describing: error)
+            )
+        }
+    }
+
     static func makeFailedReader(
         error: DabPCMReaderError,
         sampleRate: Double,
@@ -176,7 +338,7 @@ private final class PCMStandaloneProducerState: @unchecked Sendable {
 
     func handle(_ event: PipelineEvent) {
         switch event {
-        case .opened(let openedDuration, _, _, _, _):
+        case .opened(let openedDuration, let isSeekable, _, _, _):
             let normalized: TimeInterval?
             if openedDuration.isFinite, openedDuration > 0 {
                 normalized = openedDuration
@@ -186,7 +348,7 @@ private final class PCMStandaloneProducerState: @unchecked Sendable {
             lock.lock()
             duration = normalized
             lock.unlock()
-            hub.updateStreamInfo(duration: normalized)
+            hub.updateStreamInfo(duration: normalized, isSeekable: isSeekable)
         case .finished:
             lock.lock()
             finished = true

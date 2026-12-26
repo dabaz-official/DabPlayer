@@ -70,7 +70,7 @@ Spike/                      throwaway Phase 0 spike package (not a product targe
 - Never copy source code from AudioStreaming or another audio library; use it as a behavioral reference only and record attribution in `README.md`.
 - Keep `DabPlayer` service-agnostic: hosts translate their own song/queue models into `AudioEntry` values and maintain high-level queue policy.
 - Do not add `DabMix`, crossfade, beat analysis, or AutoMix to this package; they belong in a separate package built on DabPlayer.
-- The single-deck `DabPlayer` facade remains supported and unchanged. Multi-deck playback, pitch-preserving per-deck playback rate, and the optional decoded PCM reader for host analysis are provided through the additive `DabMixer`/`DabDeck`/`DabPCMReader` mechanisms; track analysis, crossfade curves, beat-matching planning, transition policy, and AutoMix stay in `DabMix`.
+- The single-deck `DabPlayer` facade remains supported and unchanged. Multi-deck playback, pitch-preserving per-deck playback rate, and the optional decoded PCM reader for host analysis (including full-entry prefetched reuse and source preflight) are provided through the additive `DabMixer`/`DabDeck`/`DabPCMReader` mechanisms; track analysis, crossfade curves, beat-matching planning, transition policy, and AutoMix stay in `DabMix`.
 - Breaking change means removing or renaming public API, or changing documented playback, timing, or queue semantics; it requires a major version bump.
 - Default to system frameworks. Adding a third-party dependency requires an ADR and recorded reason.
 

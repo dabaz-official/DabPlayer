@@ -52,6 +52,9 @@ final class MixPlaybackEngine: @unchecked Sendable {
     private var lastOutputLatencyRefreshHostTime: TimeInterval = 0
     private(set) var outputLatency: TimeInterval = 0
 
+    /// Invoked off the audio render callback before a manual-rendering step
+    /// (used for deterministic playback spool top-up).
+    var onManualRender: (@Sendable () -> Void)?
     /// Called off the render path when an intended engine restart fails.
     var onOutputFailure: (@Sendable (String) -> Void)?
     /// Called on the main thread when output latency changes.
@@ -335,6 +338,7 @@ final class MixPlaybackEngine: @unchecked Sendable {
         guard maxFrames > 0 else {
             return StereoSamples(left: [], right: [])
         }
+        onManualRender?()
         guard let buffer = AVAudioPCMBuffer(
             pcmFormat: engine.manualRenderingFormat,
             frameCapacity: AVAudioFrameCount(maxFrames)
