@@ -5,6 +5,85 @@ this file. Versions follow the semantic-versioning policy in
 [`docs/interface.md`](docs/interface.md); a package release is identified by
 its git tag.
 
+## 1.8.0 - 2026-12-26
+
+### Added
+
+- Additive continuous playback-rate ramp automation on the shared
+  `DabMixer` / `DabDeck` surface (DabMix Milestone 4C capability prerequisite):
+  - `DeckPlaybackRateRamp` (`startBusFrame`, `endBusFrame`, `startRate`,
+    `endRate`; negative frames clamp to zero, rates clamp to
+    `DeckPlaybackRateRange.minimum...maximum` `0.25...4.0`, non-finite rates
+    map to `1.0`).
+  - `@MainActor DabDeck.playbackRateRamp` read-only normalized ramp view,
+    `setPlaybackRateRamp(_:)`, and `clearPlaybackRateRamp()`.
+  - Immutable C `DRRateRamp` published through atomic release/acquire pointer
+    swap on the deck control block with render-generation retirement, matching
+    gain/rate-step/filter schedules.
+- Ramp evaluation and integration:
+  - Evaluated per output frame on the absolute mixed-bus frame timeline:
+    scalar rate before `startBusFrame`; exactly `startRate` at
+    `startBusFrame`; linear per-frame interpolation in between; exactly
+    `endRate` at `endBusFrame`; `endRate` held afterward until cleared or
+    replaced. Degenerate ramps (`endBusFrame <= startBusFrame`) apply
+    `endRate` as a step at `startBusFrame`. Past-start ramps apply on the next
+    rendered frame using the current absolute bus-frame formula.
+  - The render callback computes the effective rate in double precision per
+    output frame and accumulates the exact discrete integral into the media
+    ruler (not a block approximation), keeping `currentTime`,
+    `renderedTime`/`renderedFrame`, `duration`, `DeckProgress`, deck clock
+    `renderedTime`, and natural-end timing coherent with the ramp. Clock
+    anchors publish the integrated position and the effective rate at the last
+    rendered output frame of each callback.
+  - Existing streaming pitch-preserving WSOLA path remains in use with its
+    documented 256-output-frame grain boundary (~5.8 ms at 44.1 kHz) and
+    lookahead/underrun behavior; ±8% beat-match recovery ramps are smooth and
+    click-free with no silence gaps or dropped frames. A constant `1.0 -> 1.0`
+    ramp (and no-ramp timelines) remain sample-exact on the legacy direct PCM
+    path; once non-unit WSOLA engages, it remains engaged for that timeline.
+- Precedence, pacing, and lifecycle:
+  - Continuous ramps and discrete `playbackRateSteps` are mutually exclusive
+    through the public API: `setPlaybackRateRamp` replaces any prior ramp and
+    clears steps; `setPlaybackRate(_:atBusFrame:)` clears any ramp and
+    publishes steps; scalar `playbackRate = ...` writes the scalar and clears
+    both steps and ramp; `clearPlaybackRateSchedule()` clears both automation
+    forms; `clearPlaybackRateRamp()` clears only the ramp and reverts to
+    scalar. Scalar `playbackRate` retention is unchanged.
+  - Host settlement for a recovery ramp ending at `1.0`: call
+    `deck.playbackRate = 1.0` at/after `endBusFrame`; because the ramp already
+    holds `endRate == 1.0` and the setter writes scalar before clearing the
+    ramp, there is no rate discontinuity.
+  - Ramp retained across pause/resume (media/clock freeze while paused; shared
+    bus frames may continue, so resume evaluates at the current absolute bus
+    frame like discrete steps). Cleared by scalar assignment, discrete step
+    scheduling, `clearPlaybackRateRamp()`, `clearPlaybackRateSchedule()`,
+    prepare/load, seek, stop, unload, terminal failure, natural end, release,
+    and slot reuse.
+  - Render callback remains lock-free, allocation-free, and free of actor/
+    Objective-C hops; ramp endpoints/immutable storage live in the published
+    C block and no per-frame host work is added.
+- New `DeckRateRampTests` suite (12 tests) covering sanitization/introspection,
+  frame-by-frame linear ramp integral and clock/endpoints (`1.05 -> 1.0` and
+  `0.95 -> 1.0`), legacy/no-ramp and `1.0 -> 1.0` direct-path exactness,
+  degenerate/reversed ramps, past frames, replacement, clear mid-ramp,
+  scheduled start/before-start and mid-playback scheduling, natural-end timing
+  and clock freeze, ramp + filter + gain + second-deck isolation, pause/resume
+  freeze and absolute-bus continuation, precedence/host commit sequence,
+  seek/stop/unload/prepare/failure/natural-end/release/slot-reuse lifecycle,
+  wide-range ramps, and click-free pitch preservation for `1.08 -> 1.0` and
+  `0.92 -> 1.0` recovery windows. `Scripts/verify.sh` ThreadSanitizer filter
+  now includes `DeckRateRampTests`.
+- ADR
+  [`docs/adr/0008-continuous-playback-rate-ramp.md`](docs/adr/0008-continuous-playback-rate-ramp.md)
+  and v1.8 interface/README/host-integration documentation updates.
+  Single-deck `DabPlayer` API and behavior are unchanged.
+
+### Verification baseline
+
+- Local suite: 160 tests executed (9 opt-in hardware tests skipped), 0 failures.
+- `DeckRateRampTests` (12 tests) pass in normal and ThreadSanitizer runs.
+- Generic iOS Simulator build passes.
+
 ## 1.7.0 - 2026-12-26
 
 ### Added

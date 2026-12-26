@@ -103,6 +103,52 @@ public struct DeckPlaybackRatePoint: Sendable, Equatable {
     }
 }
 
+/// One continuous linear playback-rate ramp on a deck's absolute mixed-bus
+/// frame timeline.
+///
+/// At `startBusFrame` the effective rate is `startRate`; between endpoints it
+/// interpolates linearly per output frame and reaches `endRate` exactly at
+/// `endBusFrame`; at and after `endBusFrame` `endRate` is held until the ramp
+/// is cleared or replaced. Negative frames clamp to zero. Rates clamp to
+/// `DeckPlaybackRateRange.minimum...maximum` (`0.25...4.0`); non-finite values
+/// map to `1.0`. A degenerate ramp with `endBusFrame <= startBusFrame` applies
+/// `endRate` as a step at `startBusFrame`.
+public struct DeckPlaybackRateRamp: Sendable, Equatable {
+    /// Absolute mixed-bus output frame at which the ramp starts. Negative
+    /// values clamp to zero.
+    public var startBusFrame: Int64
+    /// Absolute mixed-bus output frame at which `endRate` is reached exactly.
+    /// Negative values clamp to zero.
+    public var endBusFrame: Int64
+    /// Effective rate at `startBusFrame`, clamped to `0.25...4.0`.
+    public var startRate: Float
+    /// Effective rate reached at `endBusFrame` and held afterward, clamped to
+    /// `0.25...4.0`.
+    public var endRate: Float
+
+    /// Creates a continuous playback-rate ramp.
+    public init(
+        startBusFrame: Int64,
+        endBusFrame: Int64,
+        startRate: Float,
+        endRate: Float
+    ) {
+        self.startBusFrame = max(0, startBusFrame)
+        self.endBusFrame = max(0, endBusFrame)
+        self.startRate = DeckPlaybackRateRange.clamp(startRate)
+        self.endRate = DeckPlaybackRateRange.clamp(endRate)
+    }
+
+    func sanitized() -> DeckPlaybackRateRamp {
+        DeckPlaybackRateRamp(
+            startBusFrame: startBusFrame,
+            endBusFrame: endBusFrame,
+            startRate: startRate,
+            endRate: endRate
+        )
+    }
+}
+
 /// One low-pass filter automation point on a deck's absolute mixed-bus frame
 /// timeline.
 ///

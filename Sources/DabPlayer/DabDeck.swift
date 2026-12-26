@@ -103,23 +103,30 @@ public final class DabDeck {
     ///
     /// Values are clamped to `DeckPlaybackRateRange.minimum...maximum`
     /// (`0.25...4.0`); non-finite values become `1.0`. Setting this property
-    /// clears any scheduled `playbackRateSteps` and applies the scalar rate to
-    /// subsequent rendered frames. A value of `1.0` uses the exact direct PCM
-    /// path when no non-unit rate has been engaged for the current entry.
+    /// clears any scheduled `playbackRateSteps` and continuous
+    /// `playbackRateRamp` and applies the scalar rate to subsequent rendered
+    /// frames. A value of `1.0` uses the exact direct PCM path when no non-unit
+    /// rate has been engaged for the current entry.
     public var playbackRate: Float {
         get { playbackRateStorage }
         set {
             guard !released else { return }
             let clamped = DeckPlaybackRateRange.clamp(newValue)
             playbackRateStorage = clamped
-            clearRateScheduleInternal()
             control.setPlaybackRate(clamped)
+            clearRateAutomationInternal()
         }
     }
 
     /// Scheduled bus-frame playback-rate steps in ascending bus-frame order.
-    /// Empty when only scalar `playbackRate` applies.
+    /// Empty when only scalar `playbackRate` applies or a continuous ramp is
+    /// active.
     public private(set) var playbackRateSteps: [DeckPlaybackRatePoint] = []
+
+    /// Active continuous bus-frame playback-rate ramp, or nil when none is
+    /// scheduled. A ramp and discrete `playbackRateSteps` are mutually
+    /// exclusive through the public API.
+    public private(set) var playbackRateRamp: DeckPlaybackRateRamp? = nil
 
     /// Normalized low-pass filter automation points in ascending mixed-bus
     /// frame order (duplicate frames keep the last supplied point). Empty when
@@ -228,6 +235,7 @@ public final class DabDeck {
     private var managed: DeckManaged?
     private var scheduleHandle: GainScheduleHandle?
     private var rateScheduleHandle: RateScheduleHandle?
+    private var rateRampHandle: RateRampHandle?
     private var filterScheduleHandle: FilterScheduleHandle?
     private var nextTokenGenerator: UInt64 = 0
     private var terminalTime: TimeInterval = 0
@@ -356,7 +364,7 @@ public final class DabDeck {
         managed?.scheduledStartBusFrame = nil
         control.setPlaying(false, startBusFrame: 0)
         setScheduleInternal(nil)
-        clearRateScheduleInternal()
+        clearRateAutomationInternal()
         clearFilterScheduleInternal()
         terminalTime = 0
         terminalFrame = 0
@@ -386,7 +394,7 @@ public final class DabDeck {
         let previousState = state
         detachManagedNow()
         setScheduleInternal(nil)
-        clearRateScheduleInternal()
+        clearRateAutomationInternal()
         clearFilterScheduleInternal()
         control.setPlaying(false, startBusFrame: 0)
         terminalTime = 0
@@ -440,7 +448,7 @@ public final class DabDeck {
         }
         let clamped = min(max(time, 0), duration)
         let targetFrame = Int64((clamped * sampleRate).rounded())
-        clearRateScheduleInternal()
+        clearRateAutomationInternal()
         clearFilterScheduleInternal()
 
         current.pcmHub.interrupt()
@@ -557,13 +565,15 @@ public final class DabDeck {
     /// set the rate from the deck's first consumed entry frame, or schedule a
     /// restore to `1.0` at a transition end frame.
     ///
-    /// Scheduled steps are retained across pause/resume but cleared by
-    /// `playbackRate = ...`, `seek(to:)`, `prepare`/`load`, `stop()`,
+    /// Scheduling a discrete step clears any active continuous
+    /// `playbackRateRamp`. Scheduled steps are retained across pause/resume but
+    /// cleared by `playbackRate = ...`, `seek(to:)`, `prepare`/`load`, `stop()`,
     /// `unload()`, failure, natural end, and `release()`. Scalar
     /// `playbackRate` is retained across `prepare`/`stop`/failure/natural end
     /// until changed explicitly.
     public func setPlaybackRate(_ rate: Float, atBusFrame frame: Int64) {
         guard !released else { return }
+        clearRateRampInternal()
         let point = DeckPlaybackRatePoint(busFrame: frame, rate: rate)
         var steps = playbackRateSteps
         if let index = steps.firstIndex(where: { $0.busFrame == point.busFrame }) {
@@ -578,6 +588,7 @@ public final class DabDeck {
     /// Convenience for `setPlaybackRate(_:atBusFrame:)` using an absolute
     /// mixed-bus time in seconds.
     public func setPlaybackRate(_ rate: Float, atBusTime time: TimeInterval) {
+        guard !released else { return }
         guard time.isFinite else {
             setPlaybackRate(rate, atBusFrame: 0)
             return
@@ -586,11 +597,57 @@ public final class DabDeck {
         setPlaybackRate(rate, atBusFrame: frame)
     }
 
-    /// Clears all scheduled bus-frame playback-rate steps without changing the
-    /// scalar `playbackRate`.
+    /// Clears all scheduled playback-rate automation (discrete
+    /// `playbackRateSteps` and any continuous `playbackRateRamp`) without
+    /// changing the scalar `playbackRate`.
     public func clearPlaybackRateSchedule() {
         guard !released else { return }
+        clearRateAutomationInternal()
+    }
+
+    /// Replaces all playback-rate automation with one continuous linear ramp.
+    ///
+    /// The ramp is evaluated by the render callback at every output frame from
+    /// the absolute mixed-bus frame: `startRate` at `startBusFrame`, linear
+    /// interpolation per output frame, `endRate` exactly at `endBusFrame`, and
+    /// `endRate` held afterward until the ramp is cleared or replaced. A
+    /// degenerate ramp with `endBusFrame <= startBusFrame` applies `endRate` as
+    /// a step at `startBusFrame`. Before the ramp starts, the scalar
+    /// `playbackRate` applies (set it equal to `startRate` for a continuous
+    /// handoff). Points already past apply from the next rendered output frame.
+    ///
+    /// Publishing a ramp clears any discrete `playbackRateSteps` schedule; a
+    /// new ramp replaces the previous ramp. The ramp is retained across
+    /// pause/resume but cleared by `playbackRate = ...`, any discrete
+    /// `setPlaybackRate(_:atBusFrame:)`, `clearPlaybackRateSchedule()`,
+    /// `seek(to:)`, `prepare`/`load`, `stop()`, `unload()`, failure, natural
+    /// end, and `release()`. To settle a completed ramp whose `endRate` is
+    /// `1.0` without a rate discontinuity, call `playbackRate = 1.0` at or
+    /// after `endBusFrame`: the setter commits the scalar value before clearing
+    /// the ramp, and the effective rate is already `endRate` at that frame.
+    public func setPlaybackRateRamp(_ ramp: DeckPlaybackRateRamp) {
+        guard !released else { return }
+        let normalized = ramp.sanitized()
+        guard let handle = RateRampHandle(ramp: normalized) else { return }
+        let old = rateRampHandle
+        control.setRateRamp(handle)
+        rateRampHandle = handle
+        playbackRateRamp = normalized
+        if let old {
+            mixer?.retireRateRamp(old)
+        }
         clearRateScheduleInternal()
+    }
+
+    /// Clears the continuous playback-rate ramp without changing scalar
+    /// `playbackRate`; effective rate returns to the scalar (or any remaining
+    /// step schedule, which is normally empty while a ramp is active) from the
+    /// next rendered output frame. After a completed ramp, either call
+    /// `playbackRate = endRate` instead (preferred) or set scalar
+    /// `playbackRate` to the desired rate before clearing.
+    public func clearPlaybackRateRamp() {
+        guard !released else { return }
+        clearRateRampInternal()
     }
 
     private func publishRateSteps(_ steps: [DeckPlaybackRatePoint]) {
@@ -616,6 +673,21 @@ public final class DabDeck {
         if let old {
             mixer?.retireRateSchedule(old)
         }
+    }
+
+    private func clearRateRampInternal() {
+        let old = rateRampHandle
+        control.setRateRamp(nil)
+        rateRampHandle = nil
+        playbackRateRamp = nil
+        if let old {
+            mixer?.retireRateRamp(old)
+        }
+    }
+
+    private func clearRateAutomationInternal() {
+        clearRateScheduleInternal()
+        clearRateRampInternal()
     }
 
     // MARK: - Low-pass filter automation
@@ -696,7 +768,7 @@ public final class DabDeck {
         }
         let previousEntryID = currentEntry?.id
         cancelManagedForReplacement()
-        clearRateScheduleInternal()
+        clearRateAutomationInternal()
         clearFilterScheduleInternal()
         currentEntry = entry
         duration = 0
@@ -1028,7 +1100,7 @@ public final class DabDeck {
         terminalFrame = finalFrame
         detachManagedNow()
         setScheduleInternal(nil)
-        clearRateScheduleInternal()
+        clearRateAutomationInternal()
         clearFilterScheduleInternal()
         state = .ended(entryID: entryID)
         syncClockFrozen(time: finalTime, duration: duration)
@@ -1049,7 +1121,7 @@ public final class DabDeck {
             managed?.scheduledStartBusFrame = nil
             control.setPlaying(false, startBusFrame: 0)
             setScheduleInternal(nil)
-            clearRateScheduleInternal()
+            clearRateAutomationInternal()
             clearFilterScheduleInternal()
             terminalTime = currentTime
             terminalFrame = renderedFrame
@@ -1234,7 +1306,7 @@ public final class DabDeck {
         released = true
         detachManagedNow()
         setScheduleInternal(nil)
-        clearRateScheduleInternal()
+        clearRateAutomationInternal()
         clearFilterScheduleInternal()
         control.setPlaying(false, startBusFrame: 0)
         state = .idle

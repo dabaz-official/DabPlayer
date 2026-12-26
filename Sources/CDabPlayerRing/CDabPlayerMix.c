@@ -38,6 +38,13 @@ struct DRRateSchedule {
     DRRatePoint points[];
 };
 
+struct DRRateRamp {
+    int64_t startBusFrame;
+    int64_t endBusFrame;
+    double startRate;
+    double endRate;
+};
+
 typedef struct {
     int64_t busFrame;
     uint32_t isBypassed;
@@ -62,6 +69,7 @@ struct DRMixDeck {
     _Atomic(DRMixTimeline *) timeline;
     _Atomic(DRGainSchedule *) schedule;
     _Atomic(DRRateSchedule *) rateSchedule;
+    _Atomic(DRRateRamp *) rateRamp;
     _Atomic(DRFilterSchedule *) filterSchedule;
     _Atomic(uint32_t) scalarGainBits;
     _Atomic(uint32_t) playbackRateBits;
@@ -100,7 +108,7 @@ struct DRMixDeck {
     int rateScheduleValid;
     int rateScheduleHasApplied;
     float rateScheduleRate;
-    float lastEffectiveRate;
+    double lastEffectiveRate;
 
     // Render-thread-local input FIFO.
     uint32_t fifoCount;
@@ -240,12 +248,32 @@ static float eval_schedule(DRMixDeck *deck, DRGainSchedule *schedule, double fra
     return (float)((double)p0.gain + ((double)p1.gain - (double)p0.gain) * t);
 }
 
-static float eval_rate(
+static double eval_rate(
     DRMixDeck *deck,
     float scalarRate,
     DRRateSchedule *schedule,
+    DRRateRamp *ramp,
     int64_t busFrame
 ) {
+    if (ramp != NULL && busFrame >= ramp->startBusFrame) {
+        if (busFrame >= ramp->endBusFrame) {
+            return ramp->endRate;
+        }
+        int64_t span = ramp->endBusFrame - ramp->startBusFrame;
+        double t = span > 0
+            ? (double)(busFrame - ramp->startBusFrame) / (double)span
+            : 1.0;
+        if (t < 0.0) {
+            t = 0.0;
+        } else if (t > 1.0) {
+            t = 1.0;
+        }
+        double rate = ramp->startRate + (ramp->endRate - ramp->startRate) * t;
+        if (!isfinite(rate)) {
+            return ramp->endRate;
+        }
+        return rate;
+    }
     if (!deck->rateScheduleValid || schedule != deck->seenRateSchedule) {
         deck->seenRateSchedule = schedule;
         deck->rateScheduleIndex = 0;
@@ -263,10 +291,10 @@ static float eval_rate(
             deck->rateScheduleIndex += 1;
         }
         if (deck->rateScheduleHasApplied) {
-            return deck->rateScheduleRate;
+            return (double)deck->rateScheduleRate;
         }
     }
-    return scalarRate;
+    return (double)scalarRate;
 }
 
 DRMixTimeline *DRMixTimelineCreate(DRPCMRingBuffer *ring, int64_t baseFrame) {
@@ -341,6 +369,27 @@ void DRRateScheduleSetPoint(
 
 void DRRateScheduleDestroy(DRRateSchedule *schedule) {
     free(schedule);
+}
+
+DRRateRamp *DRRateRampCreate(
+    int64_t startBusFrame,
+    int64_t endBusFrame,
+    float startRate,
+    float endRate
+) {
+    DRRateRamp *ramp = (DRRateRamp *)calloc(1, sizeof(DRRateRamp));
+    if (ramp == NULL) {
+        return NULL;
+    }
+    ramp->startBusFrame = startBusFrame > 0 ? startBusFrame : 0;
+    ramp->endBusFrame = endBusFrame > 0 ? endBusFrame : 0;
+    ramp->startRate = (double)sanitize_rate(startRate);
+    ramp->endRate = (double)sanitize_rate(endRate);
+    return ramp;
+}
+
+void DRRateRampDestroy(DRRateRamp *ramp) {
+    free(ramp);
 }
 
 DRFilterSchedule *DRFilterScheduleCreate(size_t pointCount) {
@@ -444,6 +493,7 @@ DRMixDeck *DRMixDeckCreate(double sampleRate) {
     atomic_init(&deck->timeline, NULL);
     atomic_init(&deck->schedule, NULL);
     atomic_init(&deck->rateSchedule, NULL);
+    atomic_init(&deck->rateRamp, NULL);
     atomic_init(&deck->filterSchedule, NULL);
     atomic_init(&deck->scalarGainBits, float_to_bits(1.0f));
     atomic_init(&deck->playbackRateBits, float_to_bits(1.0f));
@@ -465,7 +515,7 @@ DRMixDeck *DRMixDeckCreate(double sampleRate) {
     deck->outBlockCount = 0;
     deck->outBlockPos = 0;
     deck->mediaOffset = 0.0;
-    deck->lastEffectiveRate = 1.0f;
+    deck->lastEffectiveRate = 1.0;
     deck->filterWasActive = 0;
     deck->filterHasCoeffs = 0;
     deck->filterLastCutoff = 0.0;
@@ -578,6 +628,20 @@ DRRateSchedule *DRMixDeckSetRateSchedule(
     return atomic_exchange_explicit(
         &deck->rateSchedule,
         schedule,
+        memory_order_acq_rel
+    );
+}
+
+DRRateRamp *DRMixDeckSetRateRamp(
+    DRMixDeck *deck,
+    DRRateRamp *ramp
+) {
+    if (deck == NULL) {
+        return NULL;
+    }
+    return atomic_exchange_explicit(
+        &deck->rateRamp,
+        ramp,
         memory_order_acq_rel
     );
 }
@@ -1218,7 +1282,7 @@ static void render_deck(
         deck->seenRateSchedule = NULL;
         deck->rateScheduleRate = 0.0f;
         deck->rateScheduleHasApplied = 0;
-        deck->lastEffectiveRate = 1.0f;
+        deck->lastEffectiveRate = 1.0;
         deck_fifo_reset(deck);
         deck->stretchEngaged = 0;
         deck->stretchHasGrain = 0;
@@ -1257,6 +1321,10 @@ static void render_deck(
     float scalarRate = sanitize_rate(bits_to_float(playbackRateBits));
     DRRateSchedule *rateSchedule = atomic_load_explicit(
         &deck->rateSchedule,
+        memory_order_acquire
+    );
+    DRRateRamp *rateRamp = atomic_load_explicit(
+        &deck->rateRamp,
         memory_order_acquire
     );
     DRFilterSchedule *filterSchedule = atomic_load_explicit(
@@ -1380,7 +1448,13 @@ static void render_deck(
 
     while (outPos < frameCount && consuming) {
         int64_t busFrame = (int64_t)(busStartFrame + (uint64_t)outPos);
-        float rate = eval_rate(deck, scalarRate, rateSchedule, busFrame);
+        double rate = eval_rate(
+            deck,
+            scalarRate,
+            rateSchedule,
+            rateRamp,
+            busFrame
+        );
         uint64_t sourceTotal = 0;
         int sourceEndedKnown = deck_total_if_source_ended(deck, ring, &sourceTotal);
         if (requested && sourceEndedKnown &&
@@ -1562,7 +1636,7 @@ static void render_deck(
         outLeft[outPos] += sampleLeft * gain;
         outRight[outPos] += sampleRight * gain;
         deck->lastEffectiveRate = rate;
-        deck->mediaOffset += (double)rate;
+        deck->mediaOffset += rate;
         outPos += 1;
 
         if (requested) {
@@ -1620,7 +1694,7 @@ static void render_deck(
         }
         int allowed = DRPlayerClockAdvancingAllowed(deck->clock) != 0;
         int advancing = allowed && !underrun && !naturalEnded && deck->consumingLocal;
-        double playbackRate = advancing ? (double)deck->lastEffectiveRate : 0.0;
+        double playbackRate = advancing ? deck->lastEffectiveRate : 0.0;
         if (!(playbackRate >= 0.0) || !isfinite(playbackRate)) {
             playbackRate = 0.0;
         }

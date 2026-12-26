@@ -68,6 +68,29 @@ final class RateScheduleHandle: @unchecked Sendable {
     }
 }
 
+/// Swift owner for an immutable C continuous playback-rate ramp.
+final class RateRampHandle: @unchecked Sendable {
+    let handle: OpaquePointer
+    let ramp: DeckPlaybackRateRamp
+
+    init?(ramp: DeckPlaybackRateRamp) {
+        guard let handle = DRRateRampCreate(
+            ramp.startBusFrame,
+            ramp.endBusFrame,
+            ramp.startRate,
+            ramp.endRate
+        ) else {
+            return nil
+        }
+        self.handle = handle
+        self.ramp = ramp
+    }
+
+    deinit {
+        DRRateRampDestroy(handle)
+    }
+}
+
 /// Swift owner for an immutable C low-pass filter schedule.
 final class FilterScheduleHandle: @unchecked Sendable {
     let handle: OpaquePointer
@@ -141,6 +164,10 @@ final class DeckMixControl: @unchecked Sendable {
 
     func setRateSchedule(_ schedule: RateScheduleHandle?) {
         _ = DRMixDeckSetRateSchedule(handle, schedule?.handle)
+    }
+
+    func setRateRamp(_ ramp: RateRampHandle?) {
+        _ = DRMixDeckSetRateRamp(handle, ramp?.handle)
     }
 
     func setFilterSchedule(_ schedule: FilterScheduleHandle?) {

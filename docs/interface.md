@@ -1,6 +1,6 @@
 # DabPlayer Interface Contract
 
-> **Status:** v1.7 additive public API contract (see
+> **Status:** v1.8 additive public API contract (see
 > [`CHANGELOG.md`](../CHANGELOG.md)). The single-entry core, preloaded gapless
 > linear queue transitions, bounded byte-range MP3 seek (CBR/VBR,
 > matching-rate and resampled output), sequential ICY HTTP streaming with
@@ -8,7 +8,8 @@
 > built-in parametric equalizer, custom effect units, mixed-output audio tap,
 > the audio-clock-driven `PlayerClock` timeline, the additive multi-deck
 > `DabMixer` / `DabDeck` output-mix API with per-frame gain envelopes,
-> per-deck pitch-preserving playback rate with bus-frame scheduling, per-deck
+> per-deck pitch-preserving playback rate with bus-frame scheduling and
+> continuous linear rate-ramp automation, per-deck
 > low-pass filter automation with bus-frame schedules, public
 > offline manual rendering, the optional decoded PCM reader for host
 > analysis (with full-entry prefetched reuse and source preflight), and the
@@ -381,6 +382,19 @@ public struct DeckPlaybackRatePoint: Sendable, Equatable {
     public init(busFrame: Int64, rate: Float)
 }
 
+public struct DeckPlaybackRateRamp: Sendable, Equatable {
+    public var startBusFrame: Int64     // absolute mixed-bus output frame
+    public var endBusFrame: Int64       // absolute mixed-bus output frame
+    public var startRate: Float         // clamped 0.25...4.0; non-finite -> 1
+    public var endRate: Float           // clamped 0.25...4.0; non-finite -> 1
+    public init(
+        startBusFrame: Int64,
+        endBusFrame: Int64,
+        startRate: Float,
+        endRate: Float
+    )
+}
+
 public struct DeckFilterPoint: Sendable, Equatable {
     public var busFrame: Int64          // absolute mixed-bus output frame
     public var isBypassed: Bool         // explicit dry bypass from this frame
@@ -442,6 +456,7 @@ public final class DabDeck {
     public private(set) var gainEnvelope: DeckGainEnvelope?
     public var playbackRate: Float       // scalar pitch-preserving rate 0.25...4
     public private(set) var playbackRateSteps: [DeckPlaybackRatePoint]
+    public private(set) var playbackRateRamp: DeckPlaybackRateRamp?
     public private(set) var filterPoints: [DeckFilterPoint]
     public var lastRenderUnderrun: Bool { get }
 
@@ -472,6 +487,8 @@ public final class DabDeck {
     public func setPlaybackRate(_ rate: Float, atBusFrame frame: Int64)
     public func setPlaybackRate(_ rate: Float, atBusTime time: TimeInterval)
     public func clearPlaybackRateSchedule()
+    public func setPlaybackRateRamp(_ ramp: DeckPlaybackRateRamp)
+    public func clearPlaybackRateRamp()
     public func setFilterPoints(_ points: [DeckFilterPoint])
     public func clearFilterPoints()
 }
@@ -593,24 +610,30 @@ public final class DabDeck {
   are pitch-preserving tempo changes (source pitch is preserved), never raw
   resampling pitch shift. The rate of one deck never alters another deck on
   the shared bus. `DabPlayer.rate` on the single-deck facade is unchanged.
-- **Scalar vs scheduled steps:** `playbackRate = value` sets the scalar rate
-  and clears all scheduled steps. `setPlaybackRate(_:atBusFrame:)` (or
-  `atBusTime:` converted with `sampleRate`) schedules an additional step in an
-  ascending, immutable `busFrame` schedule exposed as `playbackRateSteps`:
-  the latest step whose `busFrame <=` the output frame being rendered wins.
-  Calling at the same bus frame replaces that step; multiple distinct frames
-  form a multi-step schedule. Steps are evaluated by the render callback for
-  every output frame at the exact absolute shared-bus frame, with no
-  main-thread timer.
-- **Preparation and scheduling:** rate can be set while loading, ready, or
-  paused before a scheduled `start(atBusFrame:)`; it applies starting with the
-  deck's first consumed entry frame. A step whose frame is already past at
-  publication applies from the next rendered output frame without
-  retroactively altering already-rendered audio or the media position.
-  `clearPlaybackRateSchedule()` clears steps without changing the scalar rate.
-  Scheduled steps are retained across pause/resume (steps whose bus frames
-  pass while paused are applied on the first frame after resume), but are
-  cleared by scalar `playbackRate = ...`, `prepare`/`load`, `seek(to:)`,
+- **Scalar vs scheduled steps vs ramps:** `playbackRate = value` sets the
+  scalar rate and clears all scheduled rate automation (discrete
+  `playbackRateSteps` and any continuous `playbackRateRamp`).
+  `setPlaybackRate(_:atBusFrame:)` (or `atBusTime:` converted with
+  `sampleRate`) clears any active continuous ramp and schedules an additional
+  step in an ascending, immutable `busFrame` schedule exposed as
+  `playbackRateSteps`: the latest step whose `busFrame <=` the output frame
+  being rendered wins. Calling at the same bus frame replaces that step;
+  multiple distinct frames form a multi-step schedule. `setPlaybackRateRamp`
+  replaces any active ramp and clears all scheduled steps; continuous ramps
+  and discrete steps are mutually exclusive through the public API. Steps and
+  ramps are evaluated by the render callback for every output frame at the
+  exact absolute shared-bus frame, with no main-thread timer.
+- **Preparation and scheduling:** scalar rate, steps, and ramps can be set
+  while loading, ready, or paused before a scheduled `start(atBusFrame:)`;
+  they apply starting with the deck's first consumed entry frame. A step or
+  ramp whose start frame is already past at publication applies from the next
+  rendered output frame without retroactively altering already-rendered audio
+  or the media position. `clearPlaybackRateSchedule()` clears both scheduled
+  steps and any continuous ramp without changing the scalar rate;
+  `clearPlaybackRateRamp()` clears only the ramp. Scheduled steps and ramps
+  are retained across pause/resume (bus frames passed while paused apply on
+  the first frame after resume), but are cleared by scalar
+  `playbackRate = ...`, another automation form, `prepare`/`load`, `seek(to:)`,
   `stop()`, `unload()`, terminal failure, natural end, and `release()`.
   Scalar `playbackRate` is retained across `prepare`/`stop`/failure/natural
   end until changed; pause/resume does not reset it.
@@ -630,23 +653,103 @@ public final class DabDeck {
   See ADR 0004 for the architecture and known quality limits.
 - **Timing under rate:** `currentTime`, `renderedTime`, `renderedFrame`,
   `duration`, `bufferedTime`, `DeckProgress`, and deck clock `renderedTime`
-  are **media/source timeline** values. Under an effective rate `R` the media
-  ruler advances `R` media frames per output frame; a constant-rate deck
-  reaches natural end after `ceil(remainingMediaFrames / R)` output frames
-  (the final WSOLA window may smooth per ADR 0004). `renderedFrame` is
+  are **media/source timeline** values. Under a per-output-frame effective
+  rate `R(n)` (constant scalar/steps or a continuous ramp), the media ruler
+  advances `R(n)` media frames for each output frame `n`; the render callback
+  integrates the exact per-frame values into `mediaOffset` in double
+  precision. A constant-rate deck reaches natural end after
+  `ceil(remainingMediaFrames / R)` output frames; a ramped deck reaches it at
+  the first output frame whose exact integrated media position reaches the
+  source end within the existing `1e-9`-frame tolerance (the final WSOLA
+  window may smooth per ADR 0004). `renderedFrame` is
   `seekStartFrame + floor(mediaPosition)` clamped to the duration media-frame
   bound. `DeckProgress`/events stay ordered and throttled as before; natural
   end emits final progress, `.stateChanged(.ended)`, and `.ended` once.
-  Clock anchors publish the effective deck rate as `playbackRate`, so
-  `clock().renderedTime(atHostTime:)` extrapolates media time at the effective
-  rate while advancing; `DabMixer.clock()` remains the mixed-bus output-frame
-  clock. Gain envelope breakpoints remain in media timeline frames (at rate
-  `R` an envelope spanning `F` media frames lasts `F / R` output frames);
-  declick ramps remain in output frames. Seek, pause/resume, stop, unload,
-  failure isolation, manual offline rendering, and slot reuse retain the
-  documented behavior above under non-unit rate; a streaming deck without
-  enough FIFO/ring lookahead reports the normal buffering/underrun state and
-  resumes from the frozen media ruler.
+  Clock anchors publish the integrated `renderedTime` and the effective deck
+  rate at the last rendered output frame of each render callback as
+  `playbackRate`, so `clock().renderedTime(atHostTime:)` extrapolates media
+  time at that instantaneous rate while advancing; `DabMixer.clock()` remains
+  the mixed-bus output-frame clock. Gain envelope breakpoints remain in media
+  timeline frames (at effective rate `R` an envelope spanning `F` media frames
+  lasts while the integrated media ruler covers `F`); declick ramps remain in
+  output frames. Seek, pause/resume, stop, unload, failure isolation, manual
+  offline rendering, and slot reuse retain the documented behavior above
+  under non-unit rate; a streaming deck without enough FIFO/ring lookahead
+  reports the normal buffering/underrun state and resumes from the frozen
+  media ruler.
+
+### Continuous playback-rate ramps
+
+- **Public ramp:** `DeckPlaybackRateRamp` carries `startBusFrame` and
+  `endBusFrame` (absolute mixed-bus output frames, negative values clamp to
+  zero) plus `startRate` and `endRate` (clamped to
+  `DeckPlaybackRateRange.minimum...maximum` `0.25...4.0`; non-finite values
+  map to `1.0`). `DabDeck.setPlaybackRateRamp(_:)` sanitizes current stored
+  properties, publishes one immutable C ramp schedule, and clears discrete
+  `playbackRateSteps`; `playbackRateRamp` is the read-only normalized view and
+  `clearPlaybackRateRamp()` clears only the ramp without changing scalar
+  `playbackRate`.
+- **Endpoint and interpolation semantics:** the ramp is evaluated per output
+  frame on the absolute shared mixed-bus frame timeline. For
+  `busFrame < startBusFrame`, existing scalar/step rate applies (set scalar
+  `playbackRate == startRate` for a continuous handoff). At
+  `busFrame == startBusFrame` the effective rate is exactly `startRate`;
+  between endpoints it progresses linearly per output frame
+  (`startRate + (endRate - startRate) * (busFrame - startBusFrame) /
+  (endBusFrame - startBusFrame)`) and at `busFrame == endBusFrame` it is
+  exactly `endRate`; `endRate` is held for all later frames until cleared or
+  replaced. A degenerate ramp with `endBusFrame <= startBusFrame` applies
+  `endRate` as a step at `startBusFrame`. A ramp start already in the past
+  applies from the next rendered output frame using the formula at the current
+  absolute bus frame (if the whole window is past, `endRate` applies
+  immediately); a schedule published while a render callback is in flight
+  takes effect on the following callback.
+- **Integration and clocks:** the exact per-output-frame effective rate is
+  accumulated into the media ruler in double precision (not a block
+  approximation), so `currentTime`, `renderedTime`, `renderedFrame`,
+  `duration`, `DeckProgress`, clock `renderedTime`, and natural-end timing
+  follow the ramp integral. `DabDeck.clock().playbackRate` reports the
+  instantaneous effective rate at the last rendered output frame of the most
+  recent render callback; `clock().isAdvancing` remains true while consuming
+  and false when paused/ended/underrun. Manual one-frame rendering exposes
+  the exact per-frame trajectory; larger buffers report the last frame's
+  rate in the anchor and extrapolate between callbacks at that static rate.
+  The audio grain switch remains the streaming WSOLA 256-output-frame
+  synthesis block boundary (~5.8 ms at 44.1 kHz) with the ADR 0004
+  lookahead/underrun limits and pitch preservation; within the ±8% beat-match
+  window ramps are smooth/click-free with no silence gap or dropped frames.
+- **Rate-1.0 and automation composition:** a ramp that never moves the rate
+  outside the direct-path `1.0 ± 1e-6` band (for example `1.0 -> 1.0`) leaves
+  the direct PCM path sample-exact. Any non-unit rate engages WSOLA for that
+  timeline and remains engaged after returning to `1.0`, as in ADR 0004.
+  Filtering remains after rate processing and before gain; gain envelopes stay
+  in media-timeline frames while filter points and ramp endpoints use absolute
+  mixed-bus frames. Per-deck ramps do not alter other decks, rings/readers,
+  gain/filter schedules, events, or engine state.
+- **Precedence and settlement:** continuous ramps and discrete steps are
+  mutually exclusive through public API: `setPlaybackRateRamp` clears steps and
+  replaces any prior ramp; `setPlaybackRate(_:atBusFrame:)` clears any ramp and
+  publishes steps; scalar `playbackRate = ...` writes the scalar first, then
+  clears both steps and ramp; `clearPlaybackRateSchedule()` clears both;
+  `clearPlaybackRateRamp()` clears only the ramp and reverts to scalar on the
+  next rendered frame. For a completed recovery ramp ending at `1.0`, the
+  exact host sequence is to call `deck.playbackRate = 1.0` at or after
+  `endBusFrame`: the ramp has already reached/held `endRate == 1.0`, so the
+  scalar commit and ramp removal produce no rate discontinuity (the setter
+  writes scalar before clearing the ramp). Do not call
+  `clearPlaybackRateRamp()` alone at ramp end while scalar still holds the old
+  matched rate; that reverts to scalar.
+- **Lifecycle:** the ramp schedule is retained across pause/resume; the
+  paused deck's media position/clock freeze, while shared bus frames may
+  continue (for another deck or silence), so on resume the ramp is evaluated
+  at the current absolute bus frame (matching discrete-step pause/resume
+  behavior). The ramp is cleared by `clearPlaybackRateRamp()`,
+  `clearPlaybackRateSchedule()`, scalar `playbackRate = ...`, discrete
+  `setPlaybackRate(_:atBusFrame:)`/`setPlaybackRate(_:atBusTime:)`,
+  `prepare`/`load`, `seek(to:)`, `stop()`, `unload()`, terminal failure,
+  natural end, `release()`, and slot reuse. Scalar `playbackRate` persists as
+  documented above. See
+  [`adr/0008-continuous-playback-rate-ramp.md`](adr/0008-continuous-playback-rate-ramp.md).
 
 ### Per-deck low-pass filter automation
 
@@ -771,24 +874,24 @@ public final class DabDeck {
 - **Isolation:** `DabMixer`, `DabDeck`, and `DabMixerDelegate` are
   `@MainActor`. Transport/control calls are synchronous requests from the main
   actor; `DeckID`, `DeckState`, `DeckProgress`, `DeckEvent`, `DeckGainPoint`,
-  `DeckGainEnvelope`, `DeckPlaybackRatePoint`, and `DeckFilterPoint` are
-  `Sendable` value types. Producer resolution and
+  `DeckGainEnvelope`, `DeckPlaybackRatePoint`, `DeckPlaybackRateRamp`, and
+  `DeckFilterPoint` are `Sendable` value types. Producer resolution and
   decoding run on detached background tasks per deck; `PlaybackProducer`
   reports through main-actor events keyed by a per-deck generation token.
 - **Render thread:** the `AVAudioSourceNode` pull block calls only the C mix
   function (`DRMixBusRender`) and the lock-free clock publish function. The C
   path takes no locks, allocates nothing, uses fixed stack scratch buffers,
   reads PCM only through SPSC rings with atomic release/acquire indices, reads
-  immutable timeline/gain-schedule/rate-schedule/filter-schedule pointers
-  atomically, evaluates per-frame gain envelopes, playback-rate steps, and
-  low-pass filter schedules with fixed FIFO/stack buffers and fixed deck filter
-  state, updates render-local state only on the render thread, and writes
-  atomic counters/media-position/clock anchors.
+  immutable timeline/gain-schedule/rate-schedule/rate-ramp/filter-schedule
+  pointers atomically, evaluates per-frame gain envelopes, playback-rate
+  steps/ramps, and low-pass filter schedules with fixed FIFO/stack buffers and
+  fixed deck filter state, updates render-local state only on the render
+  thread, and writes atomic counters/media-position/clock anchors.
   It never hops to an actor, task, queue, or dispatch call.
 - **Publication and retirement:** the main actor builds immutable C timelines
-  (ring + base frame), gain schedules, rate schedules, and filter schedules,
-  swaps them into the deck control with release/acquire atomics, and records
-  the previous allocation with the current render generation. The render callback increments that generation at
+  (ring + base frame), gain schedules, rate schedules, rate ramps, and filter
+  schedules, swaps them into the deck control with release/acquire atomics,
+  and records the previous allocation with the current render generation. The render callback increments that generation at
   the start of every render call. Retired allocations are destroyed only after
   the generation advances past the retirement tag (plus mixer/engine stop for
   teardown), so a callback that already loaded an old pointer can finish
@@ -816,8 +919,11 @@ filter schedule with a different cutoff changes coefficients on the next
 rendered callback with continuous filter state but no extra parameter ramp
 beyond the documented engage/bypass window; the pitch-preserving rate uses the
 documented WSOLA window/hop/similarity search with its bounded synthesis-block
-audio boundary and quality limits at extreme ratios (see ADR 0004); no gradual
-rate ramps beyond discrete bus-frame steps; output-route failure is bus-wide;
+audio boundary and quality limits at extreme ratios (see ADR 0004); gradual
+rate automation is a single linear two-endpoint ramp (no curved/multi-segment
+rate profiles or outgoing-deck tempo changes), and clock anchors report the
+instantaneous effective rate at the last rendered frame of each callback
+rather than a within-buffer ramp trajectory; output-route failure is bus-wide;
 `.manualRendering` with `renderOffline(frames:)` gives deterministic offline
 output and local-fixture tests remain the contract tests, while live-device
 route validation for the mix graph remains a hardware validation item like the
@@ -1362,8 +1468,8 @@ The integration sequence and a minimal Swift example are in
   `DabMixerRenderingMode`, `DabMixerRenderedFrames`,
   `DabMixerRenderingError`, `DeckID`, `DeckState`, `DeckProgress`,
   `DeckEvent`, `DeckGainPoint`, `DeckGainEnvelope`, `DeckPlaybackRateRange`,
-  `DeckPlaybackRatePoint`, `DeckFilterPoint`, `DabPCMReader`,
-  `DabPCMReaderOptions`,
+  `DeckPlaybackRatePoint`, `DeckPlaybackRateRamp`, `DeckFilterPoint`,
+  `DabPCMReader`, `DabPCMReaderOptions`,
   `DabPCMChannelLayout`, `DabPCMReaderMode`, `DabPCMSourceInfo`,
   `DabPCMChunk`, `DabPCMReaderError`, and the iOS-only
   `DabAudioSessionCoordinator`, including their public members. Internal
@@ -1427,6 +1533,16 @@ The integration sequence and a minimal Swift example are in
   existing public member, default, playback, timing, gain, rate, or single-deck
   behavior. Because it is additive with existing defaults intact, it is a
   minor (1.7.0) release.
+- **v1.8 additive continuous playback-rate ramp automation:**
+  `DeckPlaybackRateRamp`, `DabDeck.playbackRateRamp`,
+  `DabDeck.setPlaybackRateRamp(_:)`, and `DabDeck.clearPlaybackRateRamp()`
+  add an immutable linear per-deck rate ramp evaluated per output frame on
+  absolute mixed-bus frames, with exact endpoint/media-ruler integration,
+  deterministic replacement/precedence with scalar rates and discrete steps,
+  and `clearPlaybackRateSchedule()` extended to clear both steps and any ramp
+  without changing any existing no-ramp public member, default, playback,
+  timing, gain, filter, rate-step, or single-deck behavior. Because it is
+  additive with existing defaults intact, it is a minor (1.8.0) release.
 - **v1.0 scope:** MP3 (MPEG Layer III), AAC/M4A, and native FLAC through
   AudioToolbox; local files and fixed-length HTTP Range remote sources;
   sequential ICY streams with metadata snapshots; preloaded gapless linear

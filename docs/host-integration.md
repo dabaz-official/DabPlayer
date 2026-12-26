@@ -1,6 +1,6 @@
 # Host Integration Guide
 
-- **Applies to:** DabPlayer v1.7 additive public API contract
+- **Applies to:** DabPlayer v1.8 additive public API contract
   ([`interface.md`](interface.md), [`CHANGELOG.md`](../CHANGELOG.md))
 - **Audience:** host apps such as DabMusic integrating the Swift package
 
@@ -154,13 +154,24 @@ Typical crossfade scheduling uses the mechanism only, not policy:
    start frame and compute power-curve breakpoints for your fade as a
    `DeckGainEnvelope` in absolute deck timeline (media) frames.
 3. For beat matching, set `incoming.playbackRate` before the scheduled start
-   (pitch-preserving, default `1.0`, clamped `0.25...4.0`) and schedule
-   `incoming.setPlaybackRate(1.0, atBusFrame: endBusFrame)` for an exact
-   bus-frame restore. A scheduled step at or before the first consumed frame
-   applies from that frame; steps already past apply on the next rendered
-   frame. `playbackRate = ...` clears scheduled steps; `prepare`/`seek`/
-   `stop`/`unload`/end/failure/release also clear steps while scalar
-   `playbackRate` persists (pause/resume retains steps).
+   (pitch-preserving, default `1.0`, clamped `0.25...4.0`). For an abrupt
+   restore schedule `incoming.setPlaybackRate(1.0, atBusFrame: endBusFrame)`;
+   for Milestone 4C gradual recovery instead schedule
+   `incoming.setPlaybackRateRamp(DeckPlaybackRateRamp(startBusFrame:
+   endBusFrame, endBusFrame: recoveryEndBusFrame, startRate: matchedRate,
+   endRate: 1.0))`. Do not schedule the discrete restore at `endBusFrame` when
+   using a ramp (discrete steps and ramps are mutually exclusive and replace
+   each other). Both use exact absolute bus frames: at/before the ramp start
+   scalar `playbackRate` applies (keep it equal to `startRate` for a
+   continuous handoff); the ramp reaches `endRate` exactly at `endBusFrame`
+   and holds it. `playbackRate = ...` clears steps and any ramp; the other
+   schedule/clear methods replace the automation form as documented;
+   `prepare`/`seek`/`stop`/`unload`/end/failure/release clear both while
+   scalar `playbackRate` persists (pause/resume retains steps and ramps and
+   evaluates them at the current absolute bus frame on resume). At or after
+   `recoveryEndBusFrame`, call `incoming.playbackRate = 1.0` to commit scalar
+   unity and clear the ramp; the effective rate is already held at `1.0`, so
+   there is no discontinuity.
 4. `setGainEnvelope(_:)` and `start(atBusFrame:)` on both decks as needed;
    `start(atBusFrame:)` aligns the first consumed entry frame to the exact
    mixed-bus sample frame. Under non-unit rate, `currentTime`, `renderedFrame`,
@@ -196,10 +207,12 @@ See [`interface.md`](interface.md#multi-deck-mixer-and-output-bus) for the full
 public declarations, event ordering, gain/envelope semantics, lifecycle, and
 real-time thread-safety rules, and
 [`adr/0003-multi-deck-mixer.md`](adr/0003-multi-deck-mixer.md),
-[`adr/0004-per-deck-playback-rate.md`](adr/0004-per-deck-playback-rate.md), and
-[`adr/0007-per-deck-low-pass-filter.md`](adr/0007-per-deck-low-pass-filter.md)
-for the design decisions. Crossfade curves, beat-matching planning, filter
-planning, transition policy, and AutoMix remain outside DabPlayer.
+[`adr/0004-per-deck-playback-rate.md`](adr/0004-per-deck-playback-rate.md),
+[`adr/0007-per-deck-low-pass-filter.md`](adr/0007-per-deck-low-pass-filter.md),
+and
+[`adr/0008-continuous-playback-rate-ramp.md`](adr/0008-continuous-playback-rate-ramp.md)
+for the design decisions. Crossfade curves, beat-matching/recovery planning,
+filter planning, transition policy, and AutoMix remain outside DabPlayer.
 
 ## Decoded PCM for host analysis
 

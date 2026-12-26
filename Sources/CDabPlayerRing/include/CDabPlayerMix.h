@@ -18,6 +18,7 @@ typedef struct DRMixDeck DRMixDeck;
 typedef struct DRMixTimeline DRMixTimeline;
 typedef struct DRGainSchedule DRGainSchedule;
 typedef struct DRRateSchedule DRRateSchedule;
+typedef struct DRRateRamp DRRateRamp;
 typedef struct DRFilterSchedule DRFilterSchedule;
 
 typedef struct {
@@ -74,6 +75,20 @@ void DRRateScheduleSetPoint(
 );
 void DRRateScheduleDestroy(DRRateSchedule *schedule);
 
+/// Immutable per-deck continuous linear playback-rate ramp over the absolute
+/// mixed-bus frame interval startBusFrame...endBusFrame. At startBusFrame the
+/// effective rate is startRate, between endpoints it interpolates linearly per
+/// output frame, and at/after endBusFrame endRate holds. Rates are clamped to
+/// 0.25...4.0 with non-finite values mapped to 1.0. A degenerate ramp with
+/// endBusFrame <= startBusFrame applies endRate as a step at startBusFrame.
+DRRateRamp *DRRateRampCreate(
+    int64_t startBusFrame,
+    int64_t endBusFrame,
+    float startRate,
+    float endRate
+);
+void DRRateRampDestroy(DRRateRamp *ramp);
+
 /// Sorted immutable per-deck low-pass filter automation schedule keyed by
 /// absolute mixed-bus output frame. Each point is either an explicit bypass
 /// with a short internal wet/dry smoothing window or a finite cutoff in Hz.
@@ -122,6 +137,12 @@ void DRMixDeckSetPlaybackRate(DRMixDeck *deck, float rate);
 DRRateSchedule *DRMixDeckSetRateSchedule(
     DRMixDeck *deck,
     DRRateSchedule *schedule
+);
+/// Publishes an immutable continuous playback-rate ramp (or NULL to clear).
+/// Returns the previous ramp pointer for safe retirement by the owner.
+DRRateRamp *DRMixDeckSetRateRamp(
+    DRMixDeck *deck,
+    DRRateRamp *ramp
 );
 /// Publishes an immutable bus-frame filter schedule (or NULL for exact
 /// bypass). Returns the previous schedule pointer for safe retirement.
