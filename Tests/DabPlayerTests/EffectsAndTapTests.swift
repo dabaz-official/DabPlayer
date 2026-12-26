@@ -146,6 +146,18 @@ final class EffectsAndTapTests: XCTestCase {
         XCTAssertNil(player.audioTap)
     }
 
+    func testEqualizerPreampGainClamps() {
+        let player = DabPlayer(configuration: manualConfiguration(), mode: .manualRendering)
+        player.equalizerPreampGain = 100
+        XCTAssertEqual(player.equalizerPreampGain, 24)
+        player.equalizerPreampGain = -100
+        XCTAssertEqual(player.equalizerPreampGain, -24)
+        player.equalizerPreampGain = .nan
+        XCTAssertEqual(player.equalizerPreampGain, 0)
+        player.equalizerPreampGain = 12
+        XCTAssertEqual(player.equalizerPreampGain, 12)
+    }
+
     func testEqualizerBandCountClampsToMaximum() {
         let player = DabPlayer(configuration: manualConfiguration(), mode: .manualRendering)
         let bands = (0..<20).map { EqualizerBand(frequency: Float(100 + $0 * 500), gain: 0) }

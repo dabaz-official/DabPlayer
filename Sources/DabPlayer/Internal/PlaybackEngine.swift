@@ -65,6 +65,7 @@ final class PlaybackEngine: @unchecked Sendable {
     private var equalizerAttached = false
     private var equalizerConnected = false
     private var equalizerBands: [EqualizerBand] = []
+    private var equalizerPreampGain: Float = 0
     private var customUnits: [AVAudioUnit] = []
     private var customUnitsConnected = false
     private var audioTapHandler: AudioFrameTap?
@@ -320,6 +321,7 @@ final class PlaybackEngine: @unchecked Sendable {
     }
 
     private func applyEqualizerBands() {
+        equalizer.globalGain = equalizerPreampGain
         let bands = equalizer.bands
         for index in 0..<bands.count {
             let band = bands[index]
@@ -508,6 +510,24 @@ final class PlaybackEngine: @unchecked Sendable {
             return
         }
         rewireGraphPreservingState()
+    }
+
+    /// Sets the overall equalizer gain in decibels, clamped to
+    /// `-24...24`; non-finite input becomes zero. It applies whenever the
+    /// equalizer bands are non-empty and the equalizer node is connected.
+    func setEqualizerPreampGain(_ value: Float) {
+        let clamped = Self.clampEqualizerGain(value)
+        guard clamped != equalizerPreampGain else { return }
+        equalizerPreampGain = clamped
+        if equalizerConnected {
+            equalizer.globalGain = clamped
+        }
+    }
+
+    static func clampEqualizerGain(_ value: Float) -> Float {
+        guard value.isFinite else { return 0 }
+        let limit = PlayerEffectLimits.maxEqualizerGain
+        return min(max(value, -limit), limit)
     }
 
     /// Replaces host-provided effect units in the chain after the built-in

@@ -5,6 +5,26 @@ this file. Versions follow the semantic-versioning policy in
 [`docs/interface.md`](docs/interface.md); a package release is identified by
 its git tag.
 
+## 1.9.0 - 2026-12-26
+
+### Added
+
+- Shared-bus parametric equalizer on `DabMixer` / `MixPlaybackEngine`, matching
+  the single-deck `DabPlayer` EQ surface:
+  - `@MainActor DabMixer.equalizerBands: [EqualizerBand]` (max 16 bands; empty
+    disables EQ and restores the direct path) applied after the deck sum and
+    before `DabMixer.volume` and `DabMixer.audioTap`.
+  - `@MainActor DabMixer.equalizerPreampGain: Float` mapped to
+    `AVAudioUnitEQ.globalGain`, clamped `-24...24` dB (non-finite becomes `0`),
+    effective while bands are non-empty; updates in place.
+  - Live non-empty band and preamp changes update the existing EQ node without
+    rebuilding the graph; adding the first band or clearing the last band
+    rewires and restarts the engine when needed.
+- `@MainActor DabPlayer.equalizerPreampGain: Float` on the single-deck facade,
+  with the same clamping and in-place behavior.
+- Manual-rendering tests covering shared-mixer EQ attenuation, live disable,
+  preamp attenuation/clamping, and single-deck preamp clamping.
+
 ## 1.8.0 - 2026-12-26
 
 ### Added

@@ -193,6 +193,18 @@ public final class DabPlayer {
         }
     }
 
+    /// Overall equalizer gain in decibels, clamped to `-24...24`; non-finite
+    /// input becomes `0`. It applies while ``equalizerBands`` is non-empty;
+    /// an empty band list keeps the equalizer bypassed.
+    public var equalizerPreampGain: Float {
+        get { equalizerPreampGainStorage }
+        set {
+            let clamped = PlaybackEngine.clampEqualizerGain(newValue)
+            equalizerPreampGainStorage = clamped
+            engine?.setEqualizerPreampGain(clamped)
+        }
+    }
+
     /// Host-provided effect units installed after the built-in time-pitch and
     /// equalizer chain, in the order supplied. Units must be compatible with
     /// the player's stereo output format and must not be attached to another
@@ -249,6 +261,7 @@ public final class DabPlayer {
     private var queueIndex: Int = 0
 
     private var equalizerBandsStorage: [EqualizerBand] = []
+    private var equalizerPreampGainStorage: Float = 0
     private var progressTask: Task<Void, Never>?
     private var nextTokenGenerator: UInt64 = 0
     private var managed: [UInt64: ManagedRingState] = [:]

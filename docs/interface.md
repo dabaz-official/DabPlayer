@@ -428,6 +428,8 @@ public final class DabMixer {
     public weak var delegate: (any DabMixerDelegate)?
 
     public var volume: Float             // master mixed-bus gain 0...1
+    public var equalizerBands: [EqualizerBand] // max 16; empty = direct path
+    public var equalizerPreampGain: Float // clamped -24...24 dB; applies while EQ connected
     public var audioTap: AudioFrameTap?  // mixed output tap
     public var renderedFrames: Int64     // mixed-bus frames rendered so far
     public var lastRenderUnderrun: Bool
@@ -1366,6 +1368,7 @@ public typealias AudioFrameTap = @Sendable (
 
 // On DabPlayer:
 public var equalizerBands: [EqualizerBand] // max 16; empty = direct path
+public var equalizerPreampGain: Float      // clamped -24...24 dB; applies while bands are non-empty
 public private(set) var customAudioUnits: [AVAudioUnit]
 public func setCustomAudioUnits(_ units: [AVAudioUnit])
 public var audioTap: AudioFrameTap?        // mixed stereo output; nil removes
@@ -1375,7 +1378,12 @@ public var audioTap: AudioFrameTap?        // mixed stereo output; nil removes
   `AVAudioUnitEQ`; an empty array disables EQ and restores the direct output
   path. Adding the first band or clearing the last band while playing rewires
   the graph (brief interruption); changing bands while enabled updates
-  parameters in place.
+  parameters in place. `equalizerPreampGain` sets the unit's `globalGain`
+  (clamped `-24...24` dB, non-finite becomes `0`) and takes effect while the
+  bands are non-empty; it updates in place without rebuilding the graph. The
+  same EQ and preamp controls are exposed on `DabMixer` for the shared
+  multi-deck mixed bus, positioned after the deck sum and before master
+  `volume`/the audio tap.
 - Custom host-created `AVAudioUnit` effect nodes are deduplicated by instance,
   attached while installed, ordered after the built-in time-pitch/EQ nodes and
   before the main mixer, and detached when removed. Hosts must provide

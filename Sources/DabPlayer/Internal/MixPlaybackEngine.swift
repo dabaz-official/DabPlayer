@@ -38,6 +38,11 @@ final class MixPlaybackEngine: @unchecked Sendable {
 
     private let maximumFrameCount: AVAudioFrameCount = 4_096
     private var sourceNode: AVAudioSourceNode?
+    private let equalizer = AVAudioUnitEQ(numberOfBands: PlayerEffectLimits.maxEqualizerBands)
+    private var equalizerAttached = false
+    private var equalizerConnected = false
+    private var equalizerBands: [EqualizerBand] = []
+    private var equalizerPreampGain: Float = 0
     private var audioTapHandler: AudioFrameTap?
     private var audioTapInstalled = false
     private var manualModeEnabled = false
@@ -171,7 +176,7 @@ final class MixPlaybackEngine: @unchecked Sendable {
         }
         engine.attach(node)
         sourceNode = node
-        engine.connect(node, to: engine.mainMixerNode, format: format)
+        configureGraphConnections()
         if isManualRendering, !manualModeEnabled {
             try engine.enableManualRenderingMode(
                 .offline,
@@ -277,6 +282,98 @@ final class MixPlaybackEngine: @unchecked Sendable {
     func setVolume(_ value: Float) {
         volumeStorage = min(max(value.isFinite ? value : 1.0, 0), 1)
         DRMixBusSetMasterGain(bus, volumeStorage)
+    }
+
+    /// Sets parametric equalizer bands on the shared mixed output. An empty
+    /// array disconnects the equalizer and restores the direct signal path.
+    func setEqualizerBands(_ bands: [EqualizerBand]) {
+        let clamped = Array(bands.prefix(PlayerEffectLimits.maxEqualizerBands))
+        guard clamped != equalizerBands else { return }
+        equalizerBands = clamped
+        if sourceNode != nil, equalizerConnected, !clamped.isEmpty {
+            applyEqualizerBands()
+            return
+        }
+        rewireGraphPreservingState()
+    }
+
+    /// Sets the overall equalizer gain in decibels, clamped to `-24...24`;
+    /// non-finite input becomes zero. It applies while the equalizer is
+    /// connected.
+    func setEqualizerPreampGain(_ value: Float) {
+        let clamped = PlaybackEngine.clampEqualizerGain(value)
+        guard clamped != equalizerPreampGain else { return }
+        equalizerPreampGain = clamped
+        if equalizerConnected {
+            equalizer.globalGain = clamped
+        }
+    }
+
+    private func disconnectGraphConnections() {
+        if let sourceNode {
+            engine.disconnectNodeOutput(sourceNode)
+        }
+        if equalizerConnected {
+            engine.disconnectNodeOutput(equalizer)
+            equalizerConnected = false
+        }
+    }
+
+    private func configureGraphConnections() {
+        guard let sourceNode else { return }
+        var previous: AVAudioNode = sourceNode
+        if !equalizerBands.isEmpty {
+            if !equalizerAttached {
+                engine.attach(equalizer)
+                equalizerAttached = true
+            }
+            applyEqualizerBands()
+            engine.connect(previous, to: equalizer, format: format)
+            previous = equalizer
+            equalizerConnected = true
+        }
+        engine.connect(previous, to: engine.mainMixerNode, format: format)
+    }
+
+    private func applyEqualizerBands() {
+        equalizer.globalGain = equalizerPreampGain
+        let bands = equalizer.bands
+        for index in 0..<bands.count {
+            let band = bands[index]
+            if index < equalizerBands.count {
+                let configuration = equalizerBands[index]
+                band.filterType = .parametric
+                band.frequency = configuration.frequency
+                band.bandwidth = configuration.bandwidth
+                band.gain = configuration.gain
+                band.bypass = !configuration.isEnabled
+            } else {
+                band.bypass = true
+            }
+        }
+    }
+
+    private func rewireGraphPreservingState() {
+        guard sourceNode != nil else { return }
+        routeRestartGeneration &+= 1
+        let wasRunning = engine.isRunning || shouldBeRunning
+        if wasRunning {
+            engine.stop()
+        }
+        disconnectGraphConnections()
+        configureGraphConnections()
+        engine.mainMixerNode.outputVolume = 1.0
+        engine.prepare()
+        if wasRunning {
+            do {
+                try startHardwareEngine()
+                shouldBeRunning = true
+            } catch {
+                reportOutputFailure("Failed to restart audio output after graph change: \(error)")
+            }
+        } else {
+            shouldBeRunning = false
+        }
     }
 
     func setAudioTap(_ handler: AudioFrameTap?) {

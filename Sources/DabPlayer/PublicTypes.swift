@@ -92,6 +92,7 @@ public enum PlayerState: Sendable, Equatable {
 
 enum PlayerEffectLimits {
     static let maxEqualizerBands = 16
+    static let maxEqualizerGain: Float = 24
 }
 
 /// One parametric equalizer band applied to the player's mixed stereo output.
@@ -143,7 +144,7 @@ public struct EqualizerBand: Sendable, Equatable {
 
     private static func clampGain(_ value: Float) -> Float {
         guard value.isFinite else { return 0 }
-        return min(max(value, -24), 24)
+        return min(max(value, -PlayerEffectLimits.maxEqualizerGain), PlayerEffectLimits.maxEqualizerGain)
     }
 }
 

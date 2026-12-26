@@ -71,6 +71,8 @@ public final class DabMixer {
     let engine: MixPlaybackEngine?
 
     private var volumeStorage: Float = 1.0
+    private var equalizerBandsStorage: [EqualizerBand] = []
+    private var equalizerPreampGainStorage: Float = 0
     private var audioTapStorage: AudioFrameTap?
     private var deckStorage: [DeckID: DabDeck] = [:]
     private var deckOrder: [DeckID] = []
@@ -170,6 +172,30 @@ public final class DabMixer {
             let value = newValue.isFinite ? newValue : 1.0
             volumeStorage = min(max(value, 0), 1)
             engine?.setVolume(volumeStorage)
+        }
+    }
+
+    /// Parametric equalizer bands applied to the shared mixed output after the
+    /// deck mix and before the master gain. At most 16 bands are retained; an
+    /// empty array disables EQ and restores the direct path.
+    public var equalizerBands: [EqualizerBand] {
+        get { equalizerBandsStorage }
+        set {
+            let clamped = Array(newValue.prefix(PlayerEffectLimits.maxEqualizerBands))
+            equalizerBandsStorage = clamped
+            engine?.setEqualizerBands(clamped)
+        }
+    }
+
+    /// Overall equalizer gain in decibels, clamped to `-24...24`; non-finite
+    /// input becomes `0`. It applies while ``equalizerBands`` is non-empty;
+    /// an empty band list keeps the equalizer bypassed.
+    public var equalizerPreampGain: Float {
+        get { equalizerPreampGainStorage }
+        set {
+            let clamped = PlaybackEngine.clampEqualizerGain(newValue)
+            equalizerPreampGainStorage = clamped
+            engine?.setEqualizerPreampGain(clamped)
         }
     }
 
