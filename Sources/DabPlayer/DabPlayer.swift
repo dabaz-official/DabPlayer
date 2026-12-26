@@ -23,6 +23,7 @@ private struct ManagedRingState {
     var totalDecodedFrames: Int64 = 0
     var plannedQueueIndex: Int?
     var pendingMetadata: [[String: String]] = []
+    var pcmHub: PCMSourceHub?
 }
 
 /// Main-actor playback facade. All transport methods issue synchronous
@@ -85,6 +86,53 @@ public final class DabPlayer {
     /// unavailable.
     public func audibleTime(atHostTime hostTime: TimeInterval) -> TimeInterval? {
         clock()?.audibleTime(atHostTime: hostTime)
+    }
+
+    /// Creates a decoded PCM reader for `entry` for host/analysis consumption
+    /// off the render path.
+    ///
+    /// When `entry` matches the active or prefetched entry currently owned by
+    /// this player, the reader attaches to that producer's decoded PCM hub and
+    /// reuses its resolved source, decoder, retry, trim, and network work
+    /// without opening another connection. Otherwise this falls back to an
+    /// independent standalone decode (`DabPCMReader.open(...)`). Reading or
+    /// cancelling the reader never alters playback state, progress, queue,
+    /// rate, gain, trimming, seeking, or ring consumption.
+    public func makePCMReader(
+        for entry: AudioEntry,
+        options: DabPCMReaderOptions = .init()
+    ) -> DabPCMReader {
+        if let hub = pcmHub(for: entry) {
+            return DabPCMReader(channel: hub.attach(options: options), session: nil)
+        }
+        var readerConfiguration = configuration
+        readerConfiguration.outputSampleRate = sampleRate
+        return DabPCMReader.open(
+            entry: entry,
+            configuration: readerConfiguration,
+            options: options
+        )
+    }
+
+    private func pcmHub(for entry: AudioEntry) -> PCMSourceHub? {
+        if let token = currentToken,
+           let state = managed[token],
+           state.entry.id == entry.id,
+           let hub = state.pcmHub {
+            return hub
+        }
+        if let token = nextToken,
+           let state = managed[token],
+           state.entry.id == entry.id,
+           let hub = state.pcmHub {
+            return hub
+        }
+        for state in managed.values where state.entry.id == entry.id {
+            if let hub = state.pcmHub {
+                return hub
+            }
+        }
+        return nil
     }
 
     private var volumeStorage: Float = 1.0
@@ -223,6 +271,7 @@ public final class DabPlayer {
 
     deinit {
         for (_, state) in managed {
+            state.pcmHub?.interrupt()
             state.producerTask?.cancel()
         }
         progressTask?.cancel()
@@ -540,6 +589,7 @@ public final class DabPlayer {
 
     private func retireManagedRingsKeepingEngine() {
         for (_, state) in managed {
+            state.pcmHub?.interrupt()
             state.producerTask?.cancel()
             retireRing(state.ring)
         }
@@ -553,6 +603,7 @@ public final class DabPlayer {
 
     private func resetManagedSessionForNewEntry() {
         for (_, state) in managed {
+            state.pcmHub?.interrupt()
             state.producerTask?.cancel()
             retireRing(state.ring)
         }
@@ -567,6 +618,7 @@ public final class DabPlayer {
 
     private func cancelManagedRingsAndEngine() {
         for (_, state) in managed {
+            state.pcmHub?.interrupt()
             state.producerTask?.cancel()
         }
         managed.removeAll(keepingCapacity: true)
@@ -581,6 +633,7 @@ public final class DabPlayer {
     private func clearNextPreload() {
         if let token = nextToken {
             if let state = managed.removeValue(forKey: token) {
+                state.pcmHub?.interrupt()
                 state.producerTask?.cancel()
                 retireRing(state.ring)
             }
@@ -626,6 +679,7 @@ public final class DabPlayer {
         let token = allocateToken()
         let capacity = ring.capacityFrames
         let threshold = startupThreshold(capacity: capacity)
+        let hub = PCMSourceHub(sampleRate: sampleRate)
         var state = ManagedRingState(
             token: token,
             entry: plannedEntry,
@@ -637,7 +691,8 @@ public final class DabPlayer {
             pendingPaused: false,
             seekSettlePending: false,
             pendingInitialStartTime: nil,
-            plannedQueueIndex: plannedIndex
+            plannedQueueIndex: plannedIndex,
+            pcmHub: hub
         )
         let producer = PlaybackProducer(
             entry: plannedEntry,
@@ -647,7 +702,9 @@ public final class DabPlayer {
             startupFrames: threshold,
             startFrame: 0,
             generation: token,
-            initialResolveReason: .prefetch
+            initialResolveReason: .prefetch,
+            byteSourceFactory: byteSourceFactory,
+            pcmHub: hub
         ) { [weak self] event, eventToken in
             await self?.handle(event: event, generation: eventToken)
         }
@@ -741,6 +798,7 @@ public final class DabPlayer {
         let token = allocateToken()
         let capacity = ring.capacityFrames
         let threshold = startupThreshold(capacity: capacity)
+        let hub = PCMSourceHub(sampleRate: sampleRate)
         var state = ManagedRingState(
             token: token,
             entry: entry,
@@ -751,7 +809,8 @@ public final class DabPlayer {
             seekStartFrame: startFrame,
             pendingPaused: paused,
             seekSettlePending: isSeek,
-            pendingInitialStartTime: pendingInitialStartTime
+            pendingInitialStartTime: pendingInitialStartTime,
+            pcmHub: hub
         )
         let producer = PlaybackProducer(
             entry: entry,
@@ -765,7 +824,8 @@ public final class DabPlayer {
             initialResolveReason: .initialLoad,
             byteSourceFactory: byteSourceFactory,
             initialSource: cachedSource,
-            initialByteSource: cachedByteSource
+            initialByteSource: cachedByteSource,
+            pcmHub: hub
         ) { [weak self] event, eventToken in
             await self?.handle(event: event, generation: eventToken)
         }
@@ -859,6 +919,7 @@ public final class DabPlayer {
                     handleFailure(error, failedEntryID: failedState.entry.id)
                 } else {
                     if let removed = managed.removeValue(forKey: eventToken) {
+                        removed.pcmHub?.interrupt()
                         removed.producerTask?.cancel()
                         retireRing(removed.ring)
                     }
@@ -1048,6 +1109,7 @@ public final class DabPlayer {
         guard currentToken == oldToken else { return }
 
         if let removed = managed.removeValue(forKey: oldToken) {
+            removed.pcmHub?.interrupt()
             removed.producerTask?.cancel()
         }
 

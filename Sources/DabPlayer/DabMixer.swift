@@ -256,6 +256,39 @@ public final class DabMixer {
         }
     }
 
+    // MARK: - Decoded PCM readers
+
+    /// Creates a decoded PCM reader for `entry` for host/analysis consumption
+    /// off the render path.
+    ///
+    /// If any deck currently owns `entry` (playing, loading, ready/prefetched,
+    /// paused, or buffering), the reader attaches to that deck producer's
+    /// decoded PCM hub and reuses its source resolution, decoder, retry, trim,
+    /// seek/timeline, and network work without opening another connection.
+    /// Otherwise it falls back to an independent standalone decode
+    /// (`DabPCMReader.open(...)`). Reading or cancelling never alters deck
+    /// state, playback, queue, rate, gain, or ring consumption.
+    public func makePCMReader(
+        for entry: AudioEntry,
+        options: DabPCMReaderOptions = .init()
+    ) -> DabPCMReader {
+        for deck in decks {
+            if let reader = deck.makePCMReader(
+                forEntryID: entry.id,
+                options: options
+            ) {
+                return reader
+            }
+        }
+        var readerConfiguration = configuration
+        readerConfiguration.outputSampleRate = sampleRate
+        return DabPCMReader.open(
+            entry: entry,
+            configuration: readerConfiguration,
+            options: options
+        )
+    }
+
     // MARK: - Deck lifecycle
 
     /// Creates a deck with `id`. Returns nil when `id` is already active or

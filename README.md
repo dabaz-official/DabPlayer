@@ -5,7 +5,7 @@ the path from a remote or local audio resource to decoded PCM and speaker
 output; catalog, metadata, queue policy, persistence, and UI stay in the host
 app.
 
-> **Status:** v1.4 additive public API contract (see
+> **Status:** v1.5 additive public API contract (see
 > [`CHANGELOG.md`](CHANGELOG.md) and the versioning policy in
 > [`docs/interface.md`](docs/interface.md)). The production package at the
 > repository root implements the single-entry core — local/remote MP3, AAC/M4A,
@@ -22,8 +22,10 @@ app.
 > audible time), the additive multi-deck `DabMixer`/`DabDeck` shared-engine mix
 > bus with silent prewarm, frame-aligned starts, per-deck clocks/events,
 > sample-level gain envelopes, per-deck pitch-preserving playback rate with
-> shared-bus frame scheduling, and public offline manual rendering for
-> deterministic stereo output, and an iOS `AVAudioSession`
+> shared-bus frame scheduling, public offline manual rendering for
+> deterministic stereo output, an optional off-render decoded PCM reader for
+> host analysis (with active/prefetched producer reuse), and an iOS
+> `AVAudioSession`
 > interruption/route-change coordinator. Known validation and fixture limits
 > are recorded in `docs/phase-1-notes.md`, `docs/phase-2-notes.md`,
 > `docs/phase-3-notes.md`, `docs/flac-support.md`, and the hardware validation
@@ -42,6 +44,10 @@ DabPlayer owns:
 - a shared-engine multi-deck mix bus with silent prewarm, frame-aligned starts,
   per-deck state/clocks/errors, sample-level per-deck gain envelopes, and
   per-deck pitch-preserving playback rate with exact bus-frame scheduling
+- an optional decoded PCM reader (`DabPCMReader`) that reuses active/prefetched
+  producer decode/network work or decodes standalone entries for off-render
+  host analysis, with bounded buffers, mono/stereo Float32 chunks, media
+  timeline timestamps, and prompt cancellation/backpressure isolation
 - a main-actor playback facade with state, progress, and error events
 - a lock-free audio-clock timeline (`PlayerClock`) that hosts can sample at
   display refresh rate for rendered or latency-compensated audible time
@@ -51,8 +57,9 @@ DabPlayer deliberately does not own:
 - History, Continue Playing, or a host's layered queue policy
 - lyrics, artwork, SwiftUI views, or design tokens
 - `MPNowPlayingInfoCenter`, remote commands, or audio-session policy
-- crossfade curves, transition policy, beat matching, or AutoMix; those belong
-  to the separate `DabMix` module built on the multi-deck mechanism
+- track analysis algorithms/cache, crossfade curves, transition policy, beat
+  matching, or AutoMix; those belong to the separate `DabMix` module built on
+  the multi-deck and PCM-reader mechanisms
 
 ## Platform and stack
 
@@ -134,6 +141,34 @@ anchors and adds no new timer or concurrency hop. `PlayerClock` exposes
 paused/stopped/buffering/loading and underruns freeze the anchor. See
 [`docs/interface.md`](docs/interface.md) for the full state and timing rules.
 
+### Decoded PCM for host analysis
+
+`DabPCMReader` is an optional `AsyncSequence` of decoded planar Float32 chunks
+for analysis consumers such as DabMix. It never runs in the audio render path
+and adds no analysis policy:
+
+```swift
+let reader = player.makePCMReader(for: entry)       // reuse active/prefetched producer
+// or mixer.makePCMReader(for: entry)               // reuse any mixer deck producer
+// or DabPCMReader.open(entry: entry, configuration: config) // standalone decode
+
+for try await chunk in reader {
+    // chunk.left / chunk.right (nil for .mono), chunk.sampleRate,
+    // chunk.frameCount, chunk.startFrame (media timeline), chunk.entryDuration
+}
+```
+
+Chunks use the same trim/seek-base/retry/decoder behavior as playback;
+unknown-duration streams report nil duration and monotonic positions. Attached
+active/prefetched readers reuse the deck/player's resolved source and producer
+with no duplicate HTTP request or decoder; standalone readers decode
+independently without an audio engine. Each reader has a bounded queue:
+attached playback never blocks on a slow reader (it closes only that reader
+with `.bufferOverflow`), while standalone readers pause decode; `cancel()`/
+`close()` is prompt and never disturbs playback. See
+[`docs/interface.md`](docs/interface.md#decoded-pcm-reader-for-host-analysis)
+and [`docs/adr/0005-pcm-analysis-reader.md`](docs/adr/0005-pcm-analysis-reader.md).
+
 ### Multi-deck mixing for DabMix
 
 `DabMixer` and `DabDeck` provide only the playback/mixing mechanism; crossfade
@@ -210,6 +245,9 @@ frame coordinate. See
 - [`docs/adr/0004-per-deck-playback-rate.md`](docs/adr/0004-per-deck-playback-rate.md) —
   architecture decision: per-deck pitch-preserving WSOLA playback rate and
   exact bus-frame rate-step scheduling
+- [`docs/adr/0005-pcm-analysis-reader.md`](docs/adr/0005-pcm-analysis-reader.md) —
+  architecture decision: optional decoded PCM reader/hub for host analysis and
+  producer reuse
 - [`docs/design-review-risks.md`](docs/design-review-risks.md) — risks and
   clarifications to settle during Phase 0
 - [`AGENTS.md`](AGENTS.md) — project contract, pins, commands, and gates
@@ -249,10 +287,11 @@ device and is not part of the CI suite:
    AirPlay 2 renderer evaluation.
 4. **Multi-deck mechanism & DabMix** — `DabPlayer` now provides the additive
    shared-engine `DabMixer`/`DabDeck` bus, silent prewarm, frame-aligned
-   starts, per-deck clocks/events, sample-level gain envelopes, and
-   pitch-preserving per-deck playback rate with bus-frame scheduling. The
-   separate `DabMix` package builds dual-deck crossfade curves, beat-matched
-   transition policy, and later AutoMix research on top of it.
+   starts, per-deck clocks/events, sample-level gain envelopes,
+   pitch-preserving per-deck playback rate with bus-frame scheduling, and the
+   optional decoded PCM reader (`DabPCMReader`) for host analysis. The separate
+   `DabMix` package builds track analysis, dual-deck crossfade curves,
+   beat-matched transition policy, and later AutoMix research on top of it.
 
 FLAC is decoded through the system AudioToolbox decoder with a bounded
 byte-range seek planner for fixed-block streams. Ogg Vorbis is deferred per

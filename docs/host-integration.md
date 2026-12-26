@@ -1,6 +1,6 @@
 # Host Integration Guide
 
-- **Applies to:** DabPlayer v1.2 additive public API contract
+- **Applies to:** DabPlayer v1.5 additive public API contract
   ([`interface.md`](interface.md), [`CHANGELOG.md`](../CHANGELOG.md))
 - **Audience:** host apps such as DabMusic integrating the Swift package
 
@@ -183,6 +183,36 @@ real-time thread-safety rules, and
 [`adr/0004-per-deck-playback-rate.md`](adr/0004-per-deck-playback-rate.md) for
 the design decisions. Crossfade curves, beat-matching planning, transition
 policy, and AutoMix remain outside DabPlayer.
+
+## Decoded PCM for host analysis
+
+`DabPCMReader` exposes decoded PCM chunks off the audio render path without
+adding analysis or policy to DabPlayer:
+
+- Attach to an active or prefetched entry with
+  `player.makePCMReader(for: entry)` or `mixer.makePCMReader(for: entry)` to
+  reuse that producer's resolved source, decoder, network requests, trim,
+  retry, and timeline; no second connection/decoder is opened. Otherwise use
+  `DabPCMReader.open(entry:configuration:)` for an independent standalone
+  decode (no audio engine; `.prefetch` initial resolver reason; output rate
+  `configuration.outputSampleRate ?? 44_100`).
+- Consume `for try await chunk in reader` off the main/audio threads. Chunks
+  are planar Float32 stereo (or mono downmix with `.mono`), with sample rate,
+  channel count, frame count, absolute media `startFrame`/`startTime`, and
+  optional known `entryDuration` (nil for unknown-duration streams). Trim,
+  encoder-delay/padding, seek-base offsets, and retries match playback.
+- Each reader has a bounded queue. Active/prefetched publishing never blocks
+  on a slow reader: overflow closes only that reader with `.bufferOverflow`.
+  Standalone readers pause decode via bounded backpressure. `cancel()`/
+  `close()` or task cancellation unblocks promptly and never stops or alters
+  playback. Stop/seek/replace/unload/release interrupts unfinished readers
+  with `.sourceInterrupted`; natural completion drains queued chunks then
+  returns nil/EOF.
+- Long prefetched entries only decode ahead as far as the playback ring
+  allows; create readers before/near playback start for full analysis. Hub
+  replay history retains about two seconds (bounded) for late attach.
+  Complete contract: [`interface.md`](interface.md#decoded-pcm-reader-for-host-analysis)
+  and [`adr/0005-pcm-analysis-reader.md`](adr/0005-pcm-analysis-reader.md).
 
 ## Conditioning the output format
 

@@ -5,6 +5,64 @@ this file. Versions follow the semantic-versioning policy in
 [`docs/interface.md`](docs/interface.md); a package release is identified by
 its git tag.
 
+## 1.5.0 - 2026-12-26
+
+### Added
+
+- Optional additive decoded PCM reader for host analysis:
+  - `DabPCMReader` (`AsyncSequence`, `nextChunk()`, `cancel()`, `close()`,
+    `sampleRate`, `channelCount`, `duration`, `static open(entry:configuration:options:)`).
+  - `DabPCMReaderOptions` (`channelLayout: .mono/.stereo`, clamped
+    `maximumChunkFrames`, `maximumBufferedFrames`), `DabPCMChannelLayout`,
+    `DabPCMChunk` (planar Float32 `left`/optional `right`, `sampleRate`,
+    `frameCount`, `channelCount`, `startFrame`, `startTime`, `duration`,
+    optional `entryDuration`), and structured `DabPCMReaderError`.
+  - `DabPlayer.makePCMReader(for:options:)` and
+    `DabMixer.makePCMReader(for:options:)`: attach to an active/prefetched
+    producer's decoded PCM hub, reusing resolver/retry/network/decoder/trim/
+    seek-base work with no duplicate connection or decoder, or fall back to a
+    standalone independent decode.
+  - Standalone `DabPCMReader.open` uses the production `PlaybackProducer` with
+    a bounded private ring and background drain (no `AVAudioEngine`, no audio
+    output), `.prefetch` initial resolver reason plus existing retry reasons,
+    and `configuration.outputSampleRate ?? 44_100`; standalone slow consumers
+    pause decode via bounded backpressure.
+- PCM semantics: chunks follow playback output sample rate, encoder-delay/
+  padding trim, `assumeEncoderDelay`/`expectedDuration`, and absolute media
+  `startFrame` timeline (including seek-base offsets for attached producers);
+  mono downmixes left/right; unknown-duration streams expose nil duration with
+  monotonic timestamps. PCM is source/media PCM before per-deck gain/declick/
+  playback-rate/effects and is unaffected by deck rate or gain.
+- Active/prefetched fan-out hub with bounded ~2 s (max 131,072 frames) replay
+  history for late attach; each reader has an independent bounded queue.
+  Active publishing never blocks on slow readers: overflow closes only that
+  reader with `.bufferOverflow`; reader cancellation/close is prompt and never
+  affects playback. Natural decode completion drains queued chunks then EOF;
+  failures throw mapped structured errors after queued chunks; playback
+  stop/seek/replace/unload/release interrupts unfinished hubs with
+  `.sourceInterrupted`.
+- `PlaybackProducer` now has an optional decoded PCM hub hook and prefetched
+  producers preserve the injected byte-source factory; all producer paths
+  publish post-trim/post-seek PCM and terminal states. Render callbacks remain
+  lock-free/allocation-free with no hops; hub locking stays on background/
+  reader threads.
+- New `PCMReaderTests` covering standalone local MP3/FLAC/M4A chunk/frame/trim
+  accuracy, mono downmix and chunk caps, fixed HTTP Range, sequential ICY
+  unknown-duration/standalone and late active attach, resolver retry reasons
+  and structured failure, prompt close/cancel, standalone backpressure,
+  active/prefetched no-duplicate decode with two concurrent readers and
+  gapless prefetch promotion, mixer deck seek-base/rate reader isolation,
+  active overflow without playback stall, and stop/seek/failure reader
+  interruption.
+- ADR [`docs/adr/0005-pcm-analysis-reader.md`](docs/adr/0005-pcm-analysis-reader.md)
+  and v1.5 documentation updates.
+
+### Verification baseline
+
+- Local suite: 134 tests executed (9 opt-in hardware tests skipped), 0 failures.
+- `PCMReaderTests` (10 tests) pass in normal and ThreadSanitizer runs.
+- Generic iOS Simulator build passes.
+
 ## 1.4.0 - 2026-12-26
 
 ### Added

@@ -42,6 +42,7 @@ final class PlaybackProducer: @unchecked Sendable {
     private let byteSourceFactory: ByteSourceFactory?
     private let initialSource: AudioSource?
     private let initialByteSource: (any ByteSource)?
+    private let pcmHub: PCMSourceHub?
     private let onEvent: @Sendable (PipelineEvent, UInt64) async -> Void
 
     init(
@@ -57,6 +58,7 @@ final class PlaybackProducer: @unchecked Sendable {
         byteSourceFactory: ByteSourceFactory? = nil,
         initialSource: AudioSource? = nil,
         initialByteSource: (any ByteSource)? = nil,
+        pcmHub: PCMSourceHub? = nil,
         onEvent: @escaping @Sendable (PipelineEvent, UInt64) async -> Void
     ) {
         self.entry = entry
@@ -75,10 +77,17 @@ final class PlaybackProducer: @unchecked Sendable {
         self.byteSourceFactory = byteSourceFactory
         self.initialSource = initialSource
         self.initialByteSource = initialByteSource
+        self.pcmHub = pcmHub
         self.onEvent = onEvent
     }
 
     func run() async {
+        var didTerminate = false
+        defer {
+            if !didTerminate {
+                pcmHub?.interrupt()
+            }
+        }
         var framesWritten: Int64 = 0
         var didBecomeReady = false
         var didOpenOnce = false
@@ -234,6 +243,7 @@ final class PlaybackProducer: @unchecked Sendable {
                     openedDuration = finalDuration
                     openedSeekable = decoderInfo.isSeekable
                 }
+                pcmHub?.updateStreamInfo(duration: openedDuration)
                 if !didOpenOnce {
                     didOpenOnce = true
                     await onEvent(
@@ -267,6 +277,8 @@ final class PlaybackProducer: @unchecked Sendable {
                     await emitMetadata(from: byteSource, generation: generation)
                     if framesRead == 0 {
                         ring.markSourceEnded()
+                        pcmHub?.finish()
+                        didTerminate = true
                         if !didBecomeReady {
                             didBecomeReady = true
                             await onEvent(.startupReady, generation)
@@ -288,6 +300,8 @@ final class PlaybackProducer: @unchecked Sendable {
                         let remainingAllowed = maxOutputFrames - framesWritten
                         if remainingAllowed <= 0 {
                             ring.markSourceEnded()
+                            pcmHub?.finish()
+                            didTerminate = true
                             if !didBecomeReady {
                                 didBecomeReady = true
                                 await onEvent(.startupReady, generation)
@@ -327,6 +341,21 @@ final class PlaybackProducer: @unchecked Sendable {
                                 return
                             }
                         } else {
+                            if let pcmHub {
+                                let chunkStartFrame = effectiveStartFrame + framesWritten
+                                let entryDuration = openedDuration > 0 ? openedDuration : nil
+                                leftBuffer.withUnsafeBufferPointer { left in
+                                    rightBuffer.withUnsafeBufferPointer { right in
+                                        pcmHub.publish(
+                                            left: left.baseAddress! + offset,
+                                            right: right.baseAddress! + offset,
+                                            frameCount: written,
+                                            startFrame: chunkStartFrame,
+                                            entryDuration: entryDuration
+                                        )
+                                    }
+                                }
+                            }
                             offset += written
                             framesWritten += Int64(written)
                             if !didBecomeReady, Int(ring.framesWritten) >= startupFrames {
@@ -337,6 +366,8 @@ final class PlaybackProducer: @unchecked Sendable {
                     }
                     if let maxOutputFrames, framesWritten >= maxOutputFrames {
                         ring.markSourceEnded()
+                        pcmHub?.finish()
+                        didTerminate = true
                         if !didBecomeReady {
                             didBecomeReady = true
                             await onEvent(.startupReady, generation)
@@ -377,6 +408,8 @@ final class PlaybackProducer: @unchecked Sendable {
                     }
                     continue
                 }
+                pcmHub?.fail(failure.playerError)
+                didTerminate = true
                 await onEvent(.failed(failure.playerError), generation)
                 return
             }

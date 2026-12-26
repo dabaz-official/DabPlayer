@@ -11,6 +11,7 @@ private final class DeckManaged: @unchecked Sendable {
     let token: UInt64
     let entry: AudioEntry
     let ring: PCMRingBuffer
+    let pcmHub: PCMSourceHub
     var timeline: DeckTimelineHandle?
     var producerTask: Task<Void, Never>?
     let isSeek: Bool
@@ -34,6 +35,7 @@ private final class DeckManaged: @unchecked Sendable {
         token: UInt64,
         entry: AudioEntry,
         ring: PCMRingBuffer,
+        pcmHub: PCMSourceHub,
         timeline: DeckTimelineHandle?,
         isSeek: Bool,
         seekBaseTime: TimeInterval,
@@ -46,6 +48,7 @@ private final class DeckManaged: @unchecked Sendable {
         self.token = token
         self.entry = entry
         self.ring = ring
+        self.pcmHub = pcmHub
         self.timeline = timeline
         self.isSeek = isSeek
         self.seekBaseTime = seekBaseTime
@@ -235,6 +238,7 @@ public final class DabDeck {
     }
 
     deinit {
+        managed?.pcmHub.interrupt()
         managed?.producerTask?.cancel()
     }
 
@@ -338,6 +342,7 @@ public final class DabDeck {
         let previousState = state
         let hadEntry = currentEntry != nil
         let finalSnapshot = progressSnapshot()
+        managed?.pcmHub.interrupt()
         managed?.producerTask?.cancel()
         managed?.producerTask = nil
         managed?.shouldPlay = false
@@ -428,6 +433,7 @@ public final class DabDeck {
         let targetFrame = Int64((clamped * sampleRate).rounded())
         clearRateScheduleInternal()
 
+        current.pcmHub.interrupt()
         current.producerTask?.cancel()
         guard let ring = PCMRingBuffer(capacityFrames: mixer.ringCapacity()) else {
             failDeck(
@@ -453,10 +459,12 @@ public final class DabDeck {
         }
 
         let token = allocateToken()
+        let hub = PCMSourceHub(sampleRate: sampleRate)
         let newManaged = DeckManaged(
             token: token,
             entry: entry,
             ring: ring,
+            pcmHub: hub,
             timeline: timeline,
             isSeek: true,
             seekBaseTime: clamped,
@@ -486,7 +494,8 @@ public final class DabDeck {
             initialResolveReason: .initialLoad,
             byteSourceFactory: mixer.byteSourceFactory,
             initialSource: current.resolvedSource,
-            initialByteSource: current.resolvedByteSource
+            initialByteSource: current.resolvedByteSource,
+            pcmHub: hub
         ) { [weak self] event, eventToken in
             await self?.handle(event: event, generation: eventToken)
         }
@@ -670,10 +679,12 @@ public final class DabDeck {
         }
 
         let token = allocateToken()
+        let hub = PCMSourceHub(sampleRate: sampleRate)
         let newManaged = DeckManaged(
             token: token,
             entry: entry,
             ring: ring,
+            pcmHub: hub,
             timeline: timeline,
             isSeek: false,
             seekBaseTime: 0,
@@ -695,7 +706,8 @@ public final class DabDeck {
             initialStartTime: initialTime,
             generation: token,
             initialResolveReason: .initialLoad,
-            byteSourceFactory: mixer.byteSourceFactory
+            byteSourceFactory: mixer.byteSourceFactory,
+            pcmHub: hub
         ) { [weak self] event, eventToken in
             await self?.handle(event: event, generation: eventToken)
         }
@@ -707,6 +719,7 @@ public final class DabDeck {
 
     private func cancelManagedForReplacement() {
         if let managed {
+            managed.pcmHub.interrupt()
             managed.producerTask?.cancel()
             managed.producerTask = nil
         }
@@ -721,6 +734,7 @@ public final class DabDeck {
 
     private func detachManagedNow() {
         guard let managed else { return }
+        managed.pcmHub.interrupt()
         managed.producerTask?.cancel()
         managed.producerTask = nil
         control.replaceTimeline(nil)
@@ -949,6 +963,7 @@ public final class DabDeck {
         guard case .failed = state else {
             let failedID = entryID ?? currentEntry?.id
             let snapshot = progressSnapshot()
+            managed?.pcmHub.interrupt()
             managed?.producerTask?.cancel()
             managed?.producerTask = nil
             managed?.shouldPlay = false
@@ -1092,6 +1107,23 @@ public final class DabDeck {
             sanitizedDuration,
             isAdvancing ? playbackRate : 0,
             isAdvancing ? 1 : 0
+        )
+    }
+
+    func makePCMReader(
+        forEntryID id: String,
+        options: DabPCMReaderOptions
+    ) -> DabPCMReader? {
+        guard !released,
+              currentEntry?.id == id,
+              let managed,
+              managed.entry.id == id
+        else {
+            return nil
+        }
+        return DabPCMReader(
+            channel: managed.pcmHub.attach(options: options),
+            session: nil
         )
     }
 

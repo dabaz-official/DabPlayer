@@ -1,6 +1,6 @@
 # DabPlayer Interface Contract
 
-> **Status:** v1.4 additive public API contract (see
+> **Status:** v1.5 additive public API contract (see
 > [`CHANGELOG.md`](../CHANGELOG.md)). The single-entry core, preloaded gapless
 > linear queue transitions, bounded byte-range MP3 seek (CBR/VBR,
 > matching-rate and resampled output), sequential ICY HTTP streaming with
@@ -8,9 +8,9 @@
 > built-in parametric equalizer, custom effect units, mixed-output audio tap,
 > the audio-clock-driven `PlayerClock` timeline, the additive multi-deck
 > `DabMixer` / `DabDeck` output-mix API with per-frame gain envelopes,
-> per-deck pitch-preserving playback rate with bus-frame scheduling, and
-> public offline manual rendering, and the iOS interruption/route-change
-> coordinator are implemented. Public Swift spelling and defaults are covered
+> per-deck pitch-preserving playback rate with bus-frame scheduling, public
+> offline manual rendering, the optional decoded PCM reader for host
+> analysis, and the iOS interruption/route-change coordinator are implemented. Public Swift spelling and defaults are covered
 > by the versioning policy below; host setup is illustrated in
 > [`host-integration.md`](host-integration.md). The existing single-deck
 > `DabPlayer` public API and behavior are unchanged.
@@ -730,6 +730,209 @@ output-route failure is bus-wide; `.manualRendering` with
 tests remain the contract tests, while live-device route validation for the mix
 graph remains a hardware validation item like the single-deck engine.
 
+## Decoded PCM reader for host analysis
+
+The additive `DabPCMReader` surface exposes decoded PCM chunks off the audio
+render path for host/analysis consumers such as DabMix. It is service-agnostic
+and adds no beat/track analysis, AutoMix, crossfade curves, or queue policy.
+
+```swift
+public enum DabPCMChannelLayout: Sendable, Equatable {
+    case mono
+    case stereo
+}
+
+public struct DabPCMReaderOptions: Sendable, Equatable {
+    public var channelLayout: DabPCMChannelLayout // default .stereo
+    public var maximumChunkFrames: Int            // clamped 1...65_536; default 4096
+    public var maximumBufferedFrames: Int         // >= maxChunkFrames; default 262_144
+    public init(
+        channelLayout: DabPCMChannelLayout = .stereo,
+        maximumChunkFrames: Int = 4_096,
+        maximumBufferedFrames: Int = 262_144
+    )
+}
+
+public struct DabPCMChunk: Sendable, Equatable {
+    public let left: [Float]
+    public let right: [Float]?          // nil for mono; planar stereo otherwise
+    public let sampleRate: Double
+    public let startFrame: Int64        // absolute entry media timeline frame
+    public let entryDuration: TimeInterval? // nil when unknown (live stream)
+    public init(
+        left: [Float],
+        right: [Float]? = nil,
+        sampleRate: Double,
+        startFrame: Int64,
+        entryDuration: TimeInterval? = nil
+    )
+    public var frameCount: Int { get }
+    public var channelCount: Int { get }
+    public var startTime: TimeInterval { get }
+    public var duration: TimeInterval { get }
+}
+
+public struct DabPCMReaderError: Error, Sendable, Equatable, LocalizedError {
+    public enum Code: Sendable, Equatable {
+        case invalidSource
+        case resolverFailed
+        case network
+        case unsupportedFormat
+        case decode
+        case audioOutput
+        case seekUnavailable
+        case cancelled
+        case bufferOverflow
+        case sourceInterrupted
+        case unavailable
+    }
+    public let code: Code
+    public let message: String
+    public let underlyingDescription: String?
+    public let underlyingLocalizedDescription: String?
+    public var errorDescription: String? { get }
+}
+
+public final class DabPCMReader: AsyncSequence, @unchecked Sendable {
+    public typealias Element = DabPCMChunk
+    public var sampleRate: Double { get }
+    public var channelCount: Int { get }
+    public var duration: TimeInterval? { get }
+    public func nextChunk() async throws -> DabPCMChunk?
+    public func cancel()
+    public func close()
+    public static func open(
+        entry: AudioEntry,
+        configuration: DabPlayerConfiguration = .init(),
+        options: DabPCMReaderOptions = .init()
+    ) -> DabPCMReader
+}
+
+// On @MainActor DabPlayer:
+public func makePCMReader(
+    for entry: AudioEntry,
+    options: DabPCMReaderOptions = .init()
+) -> DabPCMReader
+
+// On @MainActor DabMixer:
+public func makePCMReader(
+    for entry: AudioEntry,
+    options: DabPCMReaderOptions = .init()
+) -> DabPCMReader
+```
+
+### PCM contract and timeline
+
+- **Layout:** chunks are planar Float32. `.stereo` delivers equal-length
+  `left` and `right` arrays (`channelCount == 2`); `.mono` averages
+  `(left + right) * 0.5` into `left` and sets `right == nil`
+  (`channelCount == 1`). `frameCount` is the sample count per channel;
+  `maximumChunkFrames` bounds each delivered chunk. Chunk split boundaries may
+  follow decoder/write/drain chunks as well as the maximum.
+- **Timeline:** `startFrame` is an absolute output-sample-rate frame on the
+  entry's audible media timeline: encoder-delay/padding trimming and seek
+  offsets are already applied exactly as for playback (frame 0 = first audible
+  entry frame after trim). `startTime == Double(startFrame) / sampleRate`;
+  `duration == Double(frameCount) / sampleRate`. Consecutive chunks have
+  monotonically contiguous `startFrame` values and preserve order across
+  buffering, resolver/decode retries, and sequential-stream reconnects.
+- **Unknown duration:** `entryDuration` on chunks and `DabPCMReader.duration`
+  are nil for unknown-duration streams (sequential/ICY/live) and finite media
+  seconds when the container provides a known duration. Timestamps still
+  advance monotonically from zero on the stream timeline.
+- **Same PCM as playback:** for active/prefetched entries, chunks are the
+  exact post-trim, post-seek-base decoded PCM written into the playback ring
+  at the playback output sample rate. They are media/source PCM before deck
+  gain envelopes, declick, non-unit playback-rate WSOLA, master volume, and
+  effects. A deck playing at rate `0.5` still supplies native-rate decoded
+  source PCM; timestamps follow media frames. For standalone readers the
+  output sample rate is `configuration.outputSampleRate ?? 44_100`; hosts
+  wanting sample-for-sample parity with a hardware-native player should pass
+  the same explicit `outputSampleRate`.
+- **Completion and failures:** `for try await chunk in reader` /
+  `nextChunk()` returns chunks in order and returns `nil` explicitly after
+  natural end-of-stream (or after `cancel()`/`close()` / task cancellation).
+  Terminal source/decoder/resolver/network errors throw structured
+  `DabPCMReaderError` after already-produced queued chunks drain. Reader
+  errors never expose `NSError` in the public surface.
+
+### Active/prefetched reuse, standalone decode, and resolver ownership
+
+- **Reuse (no duplicate decode/network):** `DabPlayer.makePCMReader(for:)` and
+  `DabMixer.makePCMReader(for:)` match `entry.id` against the active or
+  prefetched producer owned by that player/mixer. On a match the reader
+  attaches to that producer's decoded PCM hub: its resolver/retry, HTTP Range
+  or sequential stream, decoder, trim, seek base, and metadata/reconnect path
+  are reused; no second resolver call, byte-source factory call, HTTP
+  connection, or decoder is opened. The producers used for `DabPlayer`
+  preload and `DabMixer` deck prepare/seek are all wired to hubs.
+- **Hub replay history:** each attached hub retains a bounded history of up to
+  two seconds of decoded media (capped at 131,072 frames) so a reader created
+  shortly after playback started still receives the retained beginning; if
+  older chunks were evicted, a late reader starts at the earliest retained
+  chunk and its first `startFrame` shows the offset. A reader created
+  before/near start receives the full stream from frame zero when the entry
+  has not been evicted. Readers never consume or alter the playback ring, so
+  prefetched entries still hand off gaplessly; for a long prefetched entry,
+  producer decode-ahead is bounded by the existing playback ring (it pauses
+  when the ring is full), so the reader may receive the buffered prefix and
+  then continue as the ring drains. Creating a reader before playback starts
+  is recommended for full-track analysis of long entries.
+- **Standalone:** `DabPCMReader.open(entry:configuration:options:)` opens an
+  independent decode-only session with no `AVAudioEngine` and no audio output.
+  It uses the production `PlaybackProducer` plus a private bounded ring and
+  background drain task, so it shares the same resolver/retry/cancellation,
+  trimming, `assumeEncoderDelay`/`expectedDuration`, and decode semantics.
+  Its initial resolver reason is the existing `.prefetch`; retries use
+  `.retry(attempt:)`. No new `ResolveReason` case is added. Multiple
+  standalone calls are independent decodes (document the duplicate-decode
+  cost); active/prefetched reuse is the no-duplicate path.
+- **Multiple readers:** each reader gets its own bounded channel on the hub.
+  Concurrent readers on the same entry receive independent copies of the same
+  decoded stream; one reader's slowness, overflow, or cancellation does not
+  affect other readers or playback. One `DabPCMReader` is a single logical
+  consumer; create additional reader instances for additional consumers.
+
+### Backpressure, cancellation, lifecycle, and thread safety
+
+- **Attached playback readers:** publishing from the producer background
+  thread never blocks on a reader and never touches the render callback. Each
+  channel queues at most `maximumBufferedFrames`. If a slow reader would
+  exceed that bound, only that reader is failed with `.bufferOverflow` and its
+  unread queued chunks are discarded; already delivered chunks remain ordered.
+  Playback/ring production, starts, clocks, and other readers are unaffected.
+- **Standalone readers:** slow consumers apply backpressure by pausing the
+  background drain and letting the producer block on its bounded ring; memory
+  stays bounded and no overflow error is produced merely for slow reading.
+  Cancellation/close stops the drain and producer tasks promptly.
+- **Reader cancellation/close:** `cancel()`/`close()` and consuming-task
+  cancellation detach the reader promptly and make pending/future
+  `nextChunk()` return `nil`. They never cancel or disturb playback, queue
+  state, ring consumption, rate, gain, or trimming.
+- **Playback lifecycle effects on readers:** natural producer completion is
+  terminal `.finished`: already-queued chunks drain, then EOF (`nil`). Terminal
+  producer failure drains queued chunks then throws the mapped
+  `DabPCMReaderError`. If the playback owner stops, seeks, replaces/unloads/
+  releases the deck, or otherwise cancels a producer that has not already
+  terminated naturally, its hub is interrupted: queued chunks drain, then
+  readers throw `.sourceInterrupted`. Pause/resume does not cancel the
+  producer; a reader may stall once buffered ring/history fills during paused
+  playback and resumes when playback resumes. After seek/prepare the factory
+  attaches the new producer/hub; old readers do not auto-follow.
+- **Threading/real-time rule:** reader creation/factories are main-actor
+  synchronous/incremental; chunk production, hub fan-out, and consumption run
+  off the main/audio threads; chunks are `Sendable` value types. Hubs/channels
+  use locks and continuations only on producer/reader threads; the audio
+  render callback never calls reader/hub code and remains lock-free,
+  allocation-free, and free of actor/task hops. Ring, router, and retirement
+  ownership rules are unchanged.
+- **Limits:** reader history is bounded (~2 s / 131,072 frames per producer),
+  per-reader queue memory is bounded by `maximumBufferedFrames`, standalone
+  readers use a separate bounded ring and decode independently, and long
+  prefetched entries are only decoded ahead as far as the playback ring allows
+  (see ADR 0005). No analysis algorithm, beat/energy/key extraction, cache, or
+  AutoMix planning is part of this package.
+
 ## Queue and auto-advance
 
 - The library owns a linear queue and automatic advance. The host owns all
@@ -1001,8 +1204,9 @@ The integration sequence and a minimal Swift example are in
   `DabMixerRenderingMode`, `DabMixerRenderedFrames`,
   `DabMixerRenderingError`, `DeckID`, `DeckState`, `DeckProgress`,
   `DeckEvent`, `DeckGainPoint`, `DeckGainEnvelope`, `DeckPlaybackRateRange`,
-  `DeckPlaybackRatePoint`, and the iOS-only `DabAudioSessionCoordinator`,
-  including their public members. Internal
+  `DeckPlaybackRatePoint`, `DabPCMReader`, `DabPCMReaderOptions`,
+  `DabPCMChannelLayout`, `DabPCMChunk`, `DabPCMReaderError`, and the iOS-only
+  `DabAudioSessionCoordinator`, including their public members. Internal
   targets, `Spike/`, tests, and validation notes are not public API.
 - **Version policy:** semantic versioning for SwiftPM source compatibility.
   A major version is required to remove or rename public API or to change
@@ -1038,6 +1242,14 @@ The integration sequence and a minimal Swift example are in
   exact shared-bus scheduling without changing any existing public member or
   rate-`1.0` behavior. Because it is additive with existing defaults intact,
   it is a minor (1.4.0) release.
+- **v1.5 additive decoded PCM reader:** `DabPCMReader`, `DabPCMReaderOptions`,
+  `DabPCMChannelLayout`, `DabPCMChunk`, `DabPCMReaderError`,
+  `DabPlayer.makePCMReader(for:options:)`,
+  `DabMixer.makePCMReader(for:options:)`, and `DabPCMReader.open` add optional
+  off-render decoded PCM delivery/reuse for host analysis without changing any
+  existing playback, queue, resolver, trimming, timing, or rate behavior.
+  Because it is additive with existing defaults intact, it is a minor (1.5.0)
+  release.
 - **v1.0 scope:** MP3 (MPEG Layer III), AAC/M4A, and native FLAC through
   AudioToolbox; local files and fixed-length HTTP Range remote sources;
   sequential ICY streams with metadata snapshots; preloaded gapless linear
@@ -1049,11 +1261,12 @@ The integration sequence and a minimal Swift example are in
 - **Non-goals / host-owned:** Ogg Vorbis (deferred per ADR 0002),
   AirPlay 2 protocol or route implementation, custom multichannel/spatial
   rendering, embedded tag/artwork/lyrics/Now Playing, audio-session policy and
-  route-picker UI, crossfade curves/transition policy/beat matching policy,
-  key shifting, beat-aware AutoMix, and persistence/history. The multi-deck
-  mixing and per-deck pitch-preserving rate mechanisms are in DabPlayer; the
-  beat-matching/crossfade/AutoMix policy layer belongs to `DabMix` on top of
-  them. Known
+  route-picker UI, decoded-PCM analysis algorithms (tempo/key/energy/beat
+  analysis or analysis cache), crossfade curves/transition policy/beat matching
+  policy, key shifting, beat-aware AutoMix, and persistence/history. The
+  multi-deck mixing, per-deck pitch-preserving rate, and optional decoded PCM
+  reader mechanisms are in DabPlayer; the analysis/beat-matching/crossfade/
+  AutoMix policy layer belongs to `DabMix` on top of them. Known
   validation and fixture limits in
   [`flac-support.md`](flac-support.md),
   [`mp3-compatibility-notes.md`](mp3-compatibility-notes.md), and the hardware
